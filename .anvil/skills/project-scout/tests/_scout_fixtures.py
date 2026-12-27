@@ -70,6 +70,36 @@ def build_classic_project(
     return project
 
 
+def build_nested_report_project(
+    root: Path, project_name: str = "acme-q2", slug: str = "reports"
+) -> Path:
+    """Nested report thread with the report skill's fixed body →
+    ALREADY_MIGRATED (issue #1669).
+
+    The tree ``project-migrate --adopt-vn --apply`` leaves behind:
+    ``BRIEF.md`` declaring the thread as ``report`` + the nested
+    ``<slug>/<slug>.N/report.md`` version dirs. ``report.md`` is the
+    anvil:report body filename the skill still writes, so it is NOT
+    pre-#295 evidence — nothing is left to migrate.
+    """
+    project = root / project_name
+    _write(
+        project / "BRIEF.md",
+        "---\n"
+        f"project: {project_name}\n"
+        "documents:\n"
+        f"  - slug: {slug}\n"
+        "    artifact_type: report\n"
+        "---\n\n# Project BRIEF\n",
+    )
+    for n in (1, 2):
+        _write(
+            project / slug / f"{slug}.{n}" / "report.md",
+            f"# Quarterly report v{n}\n\nFindings and recommendations.\n",
+        )
+    return project
+
+
 def build_bare_threads(
     root: Path,
     project_name: str = "bare-paper",

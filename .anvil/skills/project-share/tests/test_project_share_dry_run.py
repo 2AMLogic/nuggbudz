@@ -19,6 +19,7 @@ sys.path.insert(0, str(_HERE))
 
 from _project_share_skill_lib import orchestrate  # noqa: E402
 from _share_fixtures import (  # noqa: E402
+    add_colliding_refs,
     build_full_project,
     build_project_with_unstarted_slug,
 )
@@ -68,6 +69,21 @@ class TestDryRunNoMutations(unittest.TestCase):
             # The unresolved doc surfaces as a failure even in dry-run.
             self.assertFalse(result.success)
             self.assertIn("unstarted-deck", result.report)
+
+    def test_dry_run_with_colliding_targets_raises_and_writes_nothing(
+        self,
+    ) -> None:
+        """Issue #1662: two sources mapped to one export path are a
+        plan-time hard error — dry-run raises instead of reporting a plan
+        that would silently drop one of the files."""
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            add_colliding_refs(project)
+            before = _tree_hash(project)
+            with self.assertRaisesRegex(ValueError, "appendix.md"):
+                orchestrate.run(project, dry_run=True)
+            self.assertEqual(_tree_hash(project), before)
+            self.assertFalse((project / "SHARE").exists())
 
 
 class TestDryRunReport(unittest.TestCase):

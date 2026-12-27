@@ -65,7 +65,18 @@ result = orchestrate.run(
 ```
 
 `result.threads` is the per-thread collection (resolved version, state, score,
-audit state, recommended next command); `result.stage_result` and
+audit state, recommended next command). `state` is derived from the staged
+version's own critic siblings: with no review it follows the version
+directory's `_progress.json` (DRAFTED, or REVISED once revised); a review
+that does not advance leaves it REVIEWED; one that advances makes it READY
+until its audit is clean, and AUDITED then (SKILL.md §"How a chapter's state
+is derived"). `score` / `audit_state` / `corpus_audit_state` describe the
+**staged version only** — they are `None` when no critic has read that
+version, even if an earlier (or, when an older version is pinned, later)
+version was reviewed and audited; that other version's result is on
+`other_review` / `other_audit`, each tagged with the `version` it describes,
+and is rendered in the report in parentheses (`— (.1: 42/44)`). Never report
+a chapter as audited from `other_audit` (#1629). `result.stage_result` and
 `result.compile_result` carry the staging + compile outcomes;
 `result.report` is the rendered `BOOK_REPORT.md` markdown (written to
 `result.report_path` in apply mode).

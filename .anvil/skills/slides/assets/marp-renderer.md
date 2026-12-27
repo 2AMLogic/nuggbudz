@@ -98,12 +98,28 @@ The cache hit avoids the database round-trip; tail latency drops from 180ms
 to 12ms on the p99.
 ```
 
-`slides-figures` renders the `.mmd` source to a PNG with `mmdc`:
+`slides-figures` renders the `.mmd` source to a PNG with `mmdc` — preferably
+through the shared wrapper `anvil.lib.render.render_mermaid_to_png`, which
+adds the issue-#545 `--scale 2` density, the Anvil mermaid theme, and the
+sizing flags the installed Mermaid CLI accepts. The equivalent shell command
+depends on the CLI version (issue #1769 — CLI 12 removed `--width` /
+`--height` and rejects them with `error: unknown option`):
 
 ```bash
+# Mermaid CLI 11.x (verified with 11.17.1)
 mmdc --input figures/protocol.mmd --output figures/protocol.png \
-     --width 1600 --height 900 --backgroundColor white
+     --width 1600 --height 900 --scale 2 --backgroundColor white \
+     -c anvil/lib/figures/mermaid-theme.json
+
+# Mermaid CLI 12.x (verified with 12.2.0) — same, without --width / --height
+mmdc --input figures/protocol.mmd --output figures/protocol.png \
+     --scale 2 --backgroundColor white \
+     -c anvil/lib/figures/mermaid-theme.json
 ```
+
+Check `mmdc --version` to see which applies; `commands/slides-figures.md`
+§ "Mermaid (default for diagrams)" explains what the sizing flags do on each
+version.
 
 **Why not inline?** A fenced ```mermaid block left directly in `deck.md`
 emits as **raw monospace code** in the canonical `--pdf` output (verified,
@@ -114,9 +130,11 @@ render. So diagrams must be pre-rendered to PNG. If a drafter leaves an inline
 `slides-figures` extracts it to `figures/<name>.mmd` and renders it through
 this path.
 
-**`mmdc` is required** for any deck with a diagram. It pulls Puppeteer + a
-~300MB+ headless Chromium; in CI/containers it needs `--puppeteerConfigFile`
-with `{"args":["--no-sandbox"]}`. See `commands/slides-figures.md` §
+**`mmdc` is required** for any deck with a diagram (`npm install -g
+@mermaid-js/mermaid-cli`; verified releases 11.17.1 and 12.2.0). It pulls
+Puppeteer + a ~300MB+ headless Chromium; in CI/containers it needs
+`--puppeteerConfigFile` with `{"args":["--no-sandbox"]}`. See
+`commands/slides-figures.md` §
 "Mermaid (default for diagrams)" for the full procedure.
 
 ### Path 3 — MathJax (theorem statements and equations)

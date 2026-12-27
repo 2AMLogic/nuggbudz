@@ -1,9 +1,91 @@
-"""Manifest parsing + degraded-mode fallback (issue #725)."""
+"""Manifest parsing + degraded-mode fallback (issue #725), the linked
+manifest a ``install.sh --link`` consumer carries (issue #1563): it names a
+channel instead of listing skills and a version, so both are read through the
+link -- and the ``skipped_overrides`` list beside ``installed_skills``, whose
+consumer-modified skills are installed too (issue #1666)."""
 
 from __future__ import annotations
 
-from _help_fixtures import build_repo, write_codex_shim, write_manifest, write_shim
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from anvil.lib.testing import tree_hash as _tree_hash
+from _help_fixtures import (
+    build_repo,
+    write_codex_shim,
+    write_manifest,
+    write_shim,
+    write_skill_dir,
+)
 from _help_skill_lib import introspect
+
+LINKED_SKILLS = ("essay", "memo")
+CHANNEL_VERSION = "0.11.61"
+
+
+def _channel(
+    root: Path, *, version: str = CHANNEL_VERSION, skills: tuple[str, ...] = LINKED_SKILLS
+) -> Path:
+    """A minimal channel tree: ``VERSION`` plus the ``skills/`` a consumer links."""
+
+    channel = root / "anvil" / "stable"
+    channel.mkdir(parents=True)
+    (channel / "VERSION").write_text(version + "\n", encoding="utf-8")
+    for name in skills:
+        write_skill_dir(
+            channel / "skills",
+            name,
+            description=f"{name} through the link.",
+            user_invocable=False,
+            commands=[f"{name}-draft"],
+            rubric_total=44,
+        )
+    return channel
+
+
+def _linked_repo(repo_root: Path, link_root: Path, *, link_skills: bool = True) -> None:
+    """A linked consumer: the ``L5`` manifest, and ``.anvil/skills`` as a link into the channel."""
+
+    (repo_root / ".anvil").mkdir(parents=True, exist_ok=True)
+    (repo_root / ".anvil" / "install-metadata.json").write_text(
+        json.dumps(
+            {
+                "mode": "linked",
+                "link_root": str(link_root),
+                "channel": "stable",
+                "layout_version": 3,
+                "min_version": "0.11.60",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    if link_skills:
+        (repo_root / ".anvil" / "skills").symlink_to(link_root / "anvil" / "stable" / "skills")
+
+
+def _linked_codex_parent(repo_root: Path, names: tuple[str, ...], *, as_link: bool = True) -> None:
+    """Register Codex skills the linked way: ``anvil-<name>/`` under ``.agents/skills/anvil``."""
+
+    codex = repo_root / "codex-skills"
+    for name in names:
+        (codex / f"anvil-{name}").mkdir(parents=True)
+        (codex / f"anvil-{name}" / "SKILL.md").write_text(
+            f"---\nname: anvil-{name}\n---\nshim\n", encoding="utf-8"
+        )
+    (repo_root / ".agents" / "skills").mkdir(parents=True)
+    parent = repo_root / ".agents" / "skills" / "anvil"
+    if as_link:
+        parent.symlink_to(codex)
+    else:
+        for name in names:
+            (parent / f"anvil-{name}").mkdir(parents=True)
+            (parent / f"anvil-{name}" / "SKILL.md").write_text(
+                f"---\nname: anvil-{name}\n---\nshim\n", encoding="utf-8"
+            )
 
 
 def test_manifest_wellformed(tmp_path):
@@ -126,3 +208,242 @@ def test_skill_named_in_manifest_but_dir_absent(tmp_path):
     assert "ghost" in model.unknown_skills
     assert model.find("ghost") is None
     assert model.find("memo") is not None
+
+
+# ---------------------------------------------------------------------------
+# Consumer-modified skills (issue #1666): the installer records a skill it
+# preserved rather than copied under `skipped_overrides`, not under
+# `installed_skills`. Its body is on disk like any other skill, so the
+# installed set is both lists together.
+# ---------------------------------------------------------------------------
+
+
+def test_manifest_reads_skipped_overrides(tmp_path):
+    write_manifest(
+        tmp_path,
+        installed_skills=["memo"],
+        skipped_overrides=["essay"],
+        skill_versions={"memo": "0.9.0", "essay": "0.8.0"},
+    )
+    result = introspect.read_manifest(tmp_path)
+    assert result.ok is True
+    assert result.installed_skills == ("memo",)
+    assert result.skipped_overrides == ("essay",)
+
+
+def test_manifest_without_skipped_overrides_still_parses(tmp_path):
+    """A pre-#152 manifest carries no `skipped_overrides`: none are frozen."""
+    write_manifest(tmp_path, installed_skills=["memo"])
+    result = introspect.read_manifest(tmp_path)
+    assert result.ok is True
+    assert result.skipped_overrides == ()
+
+
+@pytest.mark.parametrize("skipped_overrides", ["essay", {"essay": "0.8.0"}, 7, None])
+def test_manifest_tolerates_a_skipped_overrides_that_is_not_a_list(
+    tmp_path, skipped_overrides
+):
+    """Only a list is read; anything else is "none", never a bad manifest."""
+    write_manifest(
+        tmp_path,
+        installed_skills=["memo"],
+        raw=json.dumps(
+            {"installed_skills": ["memo"], "skipped_overrides": skipped_overrides}
+        ),
+    )
+    result = introspect.read_manifest(tmp_path)
+    assert result.ok is True
+    assert result.skipped_overrides == ()
+
+
+def test_manifest_keeps_the_string_entries_of_a_malformed_skipped_overrides(tmp_path):
+    """As check-install-staleness.sh reads the field: the strings count."""
+    write_manifest(
+        tmp_path,
+        installed_skills=["memo"],
+        raw=json.dumps(
+            {"installed_skills": ["memo"], "skipped_overrides": ["essay", 7]}
+        ),
+    )
+    result = introspect.read_manifest(tmp_path)
+    assert result.ok is True
+    assert result.skipped_overrides == ("essay",)
+
+
+def test_build_model_lists_consumer_modified_skills(tmp_path):
+    build_repo(tmp_path)
+    write_manifest(
+        tmp_path,
+        installed_skills=["memo"],
+        skipped_overrides=["essay"],
+        skill_versions={"memo": "0.9.0", "essay": "0.8.0"},
+    )
+
+    model = introspect.build_model(tmp_path)
+
+    assert model.degraded is False
+    assert [s.name for s in model.skills] == ["essay", "memo"]
+    assert model.unknown_skills == ()
+    essay = model.find("essay")
+    assert essay is not None
+    assert essay.consumer_modified is True
+    assert essay.version == "0.8.0"
+    memo = model.find("memo")
+    assert memo is not None
+    assert memo.consumer_modified is False
+    assert memo.version == "0.9.0"
+
+
+def test_build_model_names_a_skill_listed_twice_once(tmp_path):
+    """The two lists are disjoint by contract; a hand-edited manifest that
+    names a skill in both still lists it once, as consumer-modified."""
+    build_repo(tmp_path)
+    write_manifest(
+        tmp_path,
+        installed_skills=["memo", "essay"],
+        skipped_overrides=["essay"],
+        skill_versions={"memo": "0.9.0", "essay": "0.8.0"},
+    )
+
+    model = introspect.build_model(tmp_path)
+
+    assert [s.name for s in model.skills] == ["essay", "memo"]
+    assert model.find("essay").consumer_modified is True
+
+
+def test_build_model_consumer_modified_skill_with_no_dir_is_unknown(tmp_path):
+    build_repo(tmp_path)
+    write_manifest(tmp_path, installed_skills=["memo"], skipped_overrides=["ghost"])
+
+    model = introspect.build_model(tmp_path)
+
+    assert model.unknown_skills == ("ghost",)
+    assert [s.name for s in model.skills] == ["memo"]
+
+
+# ---------------------------------------------------------------------------
+# Linked installs (issue #1563): the manifest names a channel, the channel
+# decides the version, and the skills are whatever .anvil/skills resolves to.
+# ---------------------------------------------------------------------------
+
+
+def test_linked_manifest_reads_the_version_and_skills_through_the_channel(tmp_path):
+    link_root = tmp_path / "link-root"
+    _channel(link_root)
+    consumer = tmp_path / "consumer"
+    _linked_repo(consumer, link_root)
+
+    result = introspect.read_manifest(consumer)
+
+    assert result.ok is True, result.reason
+    assert result.mode == "linked"
+    assert result.channel == "stable"
+    assert result.anvil_version == CHANNEL_VERSION
+    assert result.installed_skills == tuple(sorted(LINKED_SKILLS))
+    assert result.skill_versions == {}
+    assert result.reason == ""
+
+
+def test_linked_manifest_with_a_dangling_channel_has_no_version(tmp_path):
+    consumer = tmp_path / "consumer"
+    _linked_repo(consumer, tmp_path / "nowhere")
+
+    result = introspect.read_manifest(consumer)
+
+    assert result.ok is True
+    assert result.anvil_version is None
+    assert result.installed_skills == ()
+
+
+def test_linked_skills_never_fall_back_to_the_source_layout(tmp_path):
+    """A dangling ``.anvil/skills`` link yields no skills, not the checkout's own."""
+
+    consumer = tmp_path / "consumer"
+    write_skill_dir(
+        consumer / "anvil" / "skills",
+        "ghost",
+        description="a skill only the source checkout has",
+        user_invocable=False,
+        commands=["ghost-draft"],
+    )
+    _linked_repo(consumer, tmp_path / "nowhere")
+
+    assert introspect.read_manifest(consumer).installed_skills == ()
+    model = introspect.build_model(consumer)
+    assert model.degraded is False
+    assert model.skills == ()
+    assert model.unknown_skills == ()
+
+
+def test_build_model_on_a_linked_install_is_not_degraded(tmp_path):
+    link_root = tmp_path / "link-root"
+    _channel(link_root)
+    consumer = tmp_path / "consumer"
+    _linked_repo(consumer, link_root)
+
+    model = introspect.build_model(consumer)
+
+    assert model.degraded is False
+    assert model.anvil_version == CHANNEL_VERSION
+    assert {s.name for s in model.skills} == set(LINKED_SKILLS)
+    memo = model.find("memo")
+    assert memo is not None
+    assert memo.commands == ("memo-draft",)
+    assert memo.rubric_total == 44
+    assert memo.version is None
+
+
+def test_render_help_on_a_linked_install_shows_the_channel_version_and_writes_nothing(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("ANTIGRAVITY_AGENT", raising=False)
+    link_root = tmp_path / "link-root"
+    _channel(link_root)
+    consumer = tmp_path / "consumer"
+    _linked_repo(consumer, link_root)
+    before = _tree_hash(consumer)
+
+    overview = introspect.render_help(consumer)
+    deep_dive = introspect.render_help(consumer, skill="memo")
+
+    assert CHANNEL_VERSION in overview
+    assert "degraded" not in overview.lower()
+    assert "memo through the link." in overview
+    assert "`/anvil:memo-draft`" in deep_dive
+    assert _tree_hash(consumer) == before
+
+
+@pytest.mark.parametrize("as_link", [True, False])
+def test_shim_enumeration_scans_the_linked_codex_parent(tmp_path, as_link):
+    """Issue #1562: Codex skills sit one level below a single ``.agents/skills/anvil``."""
+
+    _linked_codex_parent(tmp_path, ("memo", "essay"), as_link=as_link)
+    assert introspect.enumerate_shim_skills(tmp_path) == ("essay", "memo")
+
+
+def test_shim_enumeration_unions_the_linked_codex_parent_with_claude_shims(tmp_path):
+    _linked_codex_parent(tmp_path, ("memo", "essay"))
+    write_shim(tmp_path, "help")
+    assert introspect.enumerate_shim_skills(tmp_path) == ("essay", "help", "memo")
+
+
+def test_build_model_degraded_on_a_codex_only_linked_install_reports_every_skill(tmp_path):
+    """No manifest, no ``.claude/``: the linked Codex parent alone recovers the list."""
+
+    build_repo(tmp_path, with_manifest=False)
+    shutil.rmtree(tmp_path / ".claude")
+    _linked_codex_parent(tmp_path, ("essay", "help", "memo", "project-scout"))
+
+    model = introspect.build_model(tmp_path)
+
+    # The list comes from the linked Codex parent, not from the skill-dir
+    # fallback enumerate_source_skills would have found.
+    assert introspect.enumerate_shim_skills(tmp_path) == (
+        "essay",
+        "help",
+        "memo",
+        "project-scout",
+    )
+    assert model.degraded is True
+    assert {s.name for s in model.skills} == {"essay", "help", "memo", "project-scout"}
+    assert model.unknown_skills == ()

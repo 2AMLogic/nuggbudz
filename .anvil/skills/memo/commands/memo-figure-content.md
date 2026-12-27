@@ -28,6 +28,8 @@ This command is the memo-skill's **figure-content VLM critic** — a vision-lang
 - **Version directory** (positional argument): path to `<thread>.{N}/` containing `<thread>.pdf` and/or a `figures/` subdirectory. The PDF is discovered as `<thread>.pdf` (slug-echo per #295) or any single `*.pdf` in the directory.
 - **`--write-review`** (optional flag): when set, also write `<version_dir>.figure-content/_review.json` for auto-discovery. Without this flag the command prints a JSON summary to stdout but does NOT persist the sibling critic dir.
 - **`--pdf-dpi N`** (optional, default 150): rasterization DPI for PDF page extraction via `pdftoppm`. 150 is sensible for 1080p-class critique; bump to 200+ for fine-grained palette / chart-label evaluation.
+- **`--from-payload <json-file>`** (optional): supply pre-evaluated per-figure (or single) VLM critique JSON payload(s) produced by an agent inspecting figures directly via `read_file` (`vlm_mode: "agent"`), performing deterministic validation, roll-up, and `--write-review` sidecar output with zero external VLM API calls.
+- **`--model <id>` / `--provider {anthropic,gemini,agy}`** (optional): override the recorded model ID or force a VLM provider (otherwise auto-selects Anthropic -> Gemini -> headless `agy`).
 
 ## Outputs
 
@@ -87,7 +89,8 @@ The VLM may also emit narrative-level findings (`severity=blocker|major|minor|ni
 3. **Build per-figure prompt** (`figure_content.build_figure_content_prompt`): carries the brand palette hex list, the optional caption text, and the optional adjacent prose. Enumerates the rubric dimensions and the critical-flag taxonomy.
 4. **Run VLM pass per unique content hash** (cache miss path):
    - Hash check via `FigureVLMCache.get(content_hash)`. Hit → reuse payload, no VLM call.
-   - Miss → `VisionCritic`-mediated VLM call (callback-injected for tests; SDK-mediated for production). Result is cached by `content_hash`.
+   - Miss → `VisionCritic`-mediated VLM call (callback-injected for tests; SDK/Gemini/headless `agy` in production). Result is cached by `content_hash`.
+   - **Agent-as-VLM (`vlm_mode: "agent"`, supported, no API key)**: when running inside a multimodal agent session (`agy`, etc.), the invoking agent can inspect the figures directly via `read_file`, score them against `build_figure_content_prompt(...)`, write the per-figure JSON payload file, and pass `--from-payload <json-file> --write-review` (optionally `--model <id>`) so `figure_content.py` performs deterministic validation, roll-up, and atomic `staged_sidecar` output with zero external API calls.
    - Per-figure budget cap enforced (default 1; configurable via `vlm_budget_per_figure=`).
 5. **Map per-figure VLM payload → per-figure scores + findings + critical flags** (`_payload_to_per_figure_outputs`). Score values clamped to rubric range defensively. Sub-threshold dims (score ≤ max/2) emit a Finding even when the VLM didn't supply a narrative finding for them (safety net for "low score, no narrative entry").
 6. **Roll up scores into the rubric** (`FigureContentResult.to_review`): per-dimension mean across figures, rounded to nearest int. Total = sum of rolled-up scores; threshold = 15.
@@ -119,6 +122,10 @@ uv run --project .anvil python -m anvil.lib.figure_content \
 # Or from the anvil source repo (development):
 python -m anvil.lib.figure_content \
     anvil/skills/memo/examples/<example>/<thread>.{N}/
+
+# Agent-as-VLM (vlm_mode: "agent", zero external API calls):
+python -m anvil.lib.figure_content <thread>.{N}/ \
+    --from-payload /tmp/figure-payload.json --write-review --model gemini-2.5-pro
 ```
 
 The CLI entry-point convention (`python -m anvil.lib.figure_content <version_dir> [--write-review]`) is the **agreed coordination point** with the parallel deferred-phase critics #341 (`image-accessibility`) and #342 (`claim-figure-grounding`) — all three share an invocation shape so consumer wiring is uniform. Similarly the output-dir naming follows the `<version_dir>.<tag>/` convention that `anvil/lib/critics.py::discover_critics` recognizes without code changes (`.figure-content/` here; `.hyperlinks/` from Phase 2 / `.citations/` from Phase 3 are sibling examples).

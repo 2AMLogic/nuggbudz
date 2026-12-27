@@ -85,7 +85,8 @@ every on-disk shape (pinned symlink > real dir > walk-to-highest > none)
 and never writes or requires the consumer-side symlink convention. The
 resolved path is **dereferenced** to the concrete version dir; the
 collector then locates non-empty thread-root `refs/` and fingerprints
-top-level PDFs (SHA-256).
+top-level PDFs (SHA-256). That PDF inventory is raw — it records what is
+on disk before any strip pattern applies.
 
 `plan.build_plan` then assembles the copy manifest:
 
@@ -99,13 +100,22 @@ top-level PDFs (SHA-256).
 - The `export.cover` source file (when configured) as a top-level file at
   the export root — sibling to `EXPORT.md`, not inside any `NN-<slug>/`
   doc dir — named `cover_as` (default `README.md`).
+- The per-doc **packaged PDF** selection (`DocPlan.pdfs`), derived from
+  the filtered manifest above rather than the collector's raw inventory.
+  The preview's PDF list and the `EXPORT.md` PDF table both use this
+  selection (issue #1661).
 
 Hard errors at this step: `export.order` naming a slug not in `documents:`;
 `export.out` colliding with a document slug, `research/`, or `refs/`;
-`export.cover` not resolving to an existing file under the project root;
+`export.cover` missing or reaching the file through the output directory
+(including through a symlink);
 `export.cover_as` colliding with a reserved top-level export-root name —
 the `EXPORT.md` marker, `research/`, or a planned `NN-<slug>/` doc
-directory.
+directory; two distinct source files mapped to the same export path
+(issue #1662) — typically a version-dir `refs/<name>` and a thread-root
+`refs/<name>`, which both land at `NN-<slug>/refs/<name>`. The error
+names the shared destination and every source claiming it, so the author
+chooses which one the recipient gets instead of a copy-over deciding.
 
 Per-doc resolution failures (unstarted thread; a dangling pinned symlink
 with no fallback) are NOT hard errors — they become findings; the other
@@ -115,9 +125,10 @@ docs still export; the run exits nonzero.
 
 Print the markdown report: project root, out dir + its current guard state,
 ordering source, per-doc sections (resolved version + resolution mode, file
-counts, refs counts, PDF fingerprints, notes), and the cover-note source +
-destination when `export.cover` is configured. In `--dry-run` mode the
-command stops here — nothing is written.
+counts, refs counts, packaged PDF fingerprints, notes), and the cover-note
+source + destination when `export.cover` is configured. In `--dry-run` mode
+the command writes nothing. A doc with no packaged PDF gets a
+“no PDF included” note without filenames.
 
 ### 4. Apply (marker-guarded blow-away rebuild)
 
@@ -130,8 +141,9 @@ command stops here — nothing is written.
    (`shutil.copy2`).
 3. Write `EXPORT.md`: project name, UTC build timestamp, ordering source,
    per-doc table (ordinal, slug, resolved version-dir name, resolution
-   mode, PDF filename + SHA-256 or a "no rendered PDF" note), excluded
-   slugs, and findings for unresolved docs.
+   mode, packaged PDF filename + SHA-256 — only the PDFs actually copied —
+   or a "no PDF included" note), excluded slugs, and findings for
+   unresolved docs.
 4. With `--zip`: `shutil.make_archive` →
    `<project>/<dirname>-share-YYYYMMDD.zip` of the out tree (stdlib only).
 5. When the out dir is not covered by the consumer's `.gitignore`, record a
@@ -153,9 +165,10 @@ filenames — that resolve to a real file in the project tree which is NOT
 part of this export's copy set (e.g. a thread body citing a project-root
 working document like `STRATEGIC-OPTIONS.md`). This runs against the
 plan's already-collected source files, so it fires in `--dry-run` mode
-too. Findings are **reported, never blocking** — the citation may be
-deliberate — and appear both in the run summary and in `EXPORT.md`'s
-`## Citations` section.
+too. Findings are advisory. The run summary includes the citation and
+resolved path. In `EXPORT.md`'s `## Citations` section, a finding for a
+PDF excluded by `export.strip` identifies the citing file and omits the
+target details. Packaged Markdown is copied verbatim.
 
 ## Output
 
@@ -172,9 +185,16 @@ the rebuild was refused, verification failed, or any doc failed to resolve
 - `export.order` slug not in `documents:`: hard-fail naming the slug.
 - `export.cover` set but not resolving to an existing file under the
   project root (issue #757): hard-fail at plan time, no writes.
+- If looking up the cover traverses `export.out`, even through a chain of
+  symlinks, planning stops before the rebuild. Move the note outside the output directory and
+  update `export.cover` in `BRIEF.md`.
 - `export.cover_as` colliding with the `EXPORT.md` marker, `research/`, or
   a planned `NN-<slug>/` doc directory (issue #757): hard-fail at plan
   time, no writes.
+- Two distinct source files mapped to the same export path (issue #1662)
+  — a version-dir `refs/<name>` and a thread-root `refs/<name>` of the
+  same name: hard-fail at plan time naming the shared destination and
+  both sources, no writes; a previous export is left intact.
 - Non-empty out dir without the `EXPORT.md` marker: refusal, no deletion,
   nonzero exit.
 - Unresolvable doc: finding + nonzero exit; other docs still export.

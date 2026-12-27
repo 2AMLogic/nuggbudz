@@ -5,10 +5,7 @@ This module is the "render-the-artifact-to-pixels" primitive consumed by
 external tools as subprocess shell-outs:
 
 - ``marp`` (the Marp CLI) for Markdown deck/slides → PDF.
-- ``pdftoppm`` (poppler-utils) for PDF → per-page PNGs. This is the
-  primary path; ``pdf2image`` (Python wrapper around the same library) is
-  a documented fallback for environments where ``pdftoppm`` is not on
-  PATH but the Python wheel is installed.
+- ``pdftoppm`` (poppler-utils) for PDF → per-page PNGs.
 - ``pandoc`` for prose Markdown (paper/report) → PDF.
 - Nothing — for ``render_matplotlib_figures`` which just enumerates an
   already-rendered ``figures/`` directory.
@@ -31,33 +28,59 @@ Design notes
    missing — the caller should not have to grep ``FileNotFoundError``
    tracebacks.
 
-pdftoppm vs pdf2image
----------------------
+pdftoppm
+--------
 
-The default path uses ``pdftoppm`` directly. It's the upstream tool
+``render_pdf_to_pngs`` runs ``pdftoppm`` directly. It's the upstream tool
 shipped by poppler-utils and is already documented as a ``deck-design``
 dependency. Output filenames follow pdftoppm's convention: passing
 ``page`` as the output basename produces ``page-1.png``, ``page-2.png``,
 etc. (one-indexed, no zero-padding). ``render_pdf_to_pngs`` re-walks
 the directory and returns the sorted list.
 
-The ``pdf2image`` Python wrapper (https://pypi.org/project/pdf2image/)
-calls ``pdftoppm`` under the hood. It is documented here as a fallback
-for environments where the Python wheel is preferred over a system
-package install, but is not used by default — ``pdftoppm`` directly
-keeps the dependency set minimal.
-
-If neither is available, ``render_pdf_to_pngs`` raises ``RenderError``
-with a message naming both options.
+If ``pdftoppm`` is not on PATH, ``render_pdf_to_pngs`` raises
+``RenderError`` with the poppler install commands.
 """
 
 from __future__ import annotations
 
+import functools
 import importlib.util
+import json
+import os
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import List, Optional
+
+
+DEFAULT_RENDER_TIMEOUT_S: float = 120.0
+
+
+def _resolve_timeout(timeout: Optional[float]) -> float:
+    """Resolve subprocess timeout: explicit arg > ANVIL_RENDER_TIMEOUT_S > default."""
+    if timeout is not None:
+        return float(timeout)
+    raw = os.environ.get("ANVIL_RENDER_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_RENDER_TIMEOUT_S
+
+
+def _needs_chromium_no_sandbox() -> bool:
+    """Return True when running inside an agent/container sandbox needing --no-sandbox."""
+    for var in ("ANTIGRAVITY_AGENT", "ANVIL_CHROMIUM_NO_SANDBOX"):
+        val = os.environ.get(var, "").strip().lower()
+        if val and val not in ("0", "false"):
+            return True
+    return False
 
 
 # Default Marp config path, resolved relative to THIS module file (not the
@@ -84,6 +107,8 @@ def render_marp_to_pdf(
     deck_md: Path,
     out_pdf: Path,
     config: Optional[Path] = None,
+    *,
+    timeout: Optional[float] = None,
 ) -> Path:
     """Render a Marp Markdown deck to PDF.
 
@@ -148,13 +173,20 @@ def render_marp_to_pdf(
         str(out_pdf),
     ]
 
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-        stdin=subprocess.DEVNULL,
-    )
+    effective_timeout = _resolve_timeout(timeout)
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RenderError(
+            f"marp timed out after {effective_timeout:g}s"
+        ) from exc
     if result.returncode != 0:
         raise RenderError(
             f"marp failed (exit {result.returncode}): "
@@ -175,7 +207,9 @@ def render_marp_to_pdf(
 # ``mmdc → PNG`` is the only working diagram path for the PDF.
 MMDC_REMEDIATION = (
     "mmdc (mermaid-cli) not found on PATH — required to render mermaid "
-    "diagrams to PNG. Install with `npm install -g @mermaid-js/mermaid-cli`. "
+    "diagrams to PNG. Install with `npm install -g @mermaid-js/mermaid-cli` "
+    "(verified releases: 11.17.1 and 12.2.0; the renderer adapts its sizing "
+    "flags to the installed major). "
     "Note: mmdc pulls Puppeteer + a ~300MB+ headless Chromium on first "
     "install. In CI/containers Chromium typically needs --no-sandbox: pass "
     "`mmdc --puppeteerConfigFile <file>` where <file> contains "
@@ -275,21 +309,197 @@ def check_mmdc_launchable(*, timeout: float = 30.0) -> bool:
         # Minimal valid mermaid grammar — a single-node flowchart. Enough to
         # force mmdc through the Puppeteer launch + SVG→PNG path.
         probe_mmd.write_text("flowchart TD\n  A[probe]\n", encoding="utf-8")
+        cmd = [
+            "mmdc",
+            "--input",
+            str(probe_mmd),
+            "--output",
+            str(probe_png),
+        ]
+        if _needs_chromium_no_sandbox():
+            puppeteer_cfg = Path(td) / "puppeteer-config.json"
+            puppeteer_cfg.write_text(
+                json.dumps({"args": ["--no-sandbox"]}), encoding="utf-8"
+            )
+            cmd.extend(["-p", str(puppeteer_cfg)])
         try:
             result = subprocess.run(
-                [
-                    "mmdc",
-                    "--input",
-                    str(probe_mmd),
-                    "--output",
-                    str(probe_png),
-                ],
+                cmd,
                 capture_output=True,
                 timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0 and probe_png.exists()
+
+
+# ---------------------------------------------------------------------------
+# Mermaid CLI version compatibility (issue #1769)
+# ---------------------------------------------------------------------------
+#
+# Mermaid CLI 12.0 removed ``--width`` / ``--height`` (the Puppeteer
+# viewport) in favour of a single ``--size``. An unversioned
+# ``npm install -g @mermaid-js/mermaid-cli`` resolves to 12.x, so a wrapper
+# that hard-codes the 11.x viewport flags fails every render with
+# ``error: unknown option '--width'`` before Chromium starts. The renderer
+# probes ``mmdc --version`` (a Node-only call, no browser launch) and builds
+# the sizing flags for the installed major.
+#
+# The two flag sets are NOT interchangeable (measured against the published
+# packages with the Anvil theme):
+#
+# - 11.x ``--width W --height H`` is the viewport the diagram renders INTO.
+#   The PNG is still cropped to the diagram's intrinsic bounding box, so a
+#   diagram that fits comes out at natural size; only a diagram wider than
+#   the viewport is scaled down (to ``W - 16``). ``H`` never changes PNG
+#   output.
+# - 12.x ``--size N`` sets the diagram's longest side to exactly ``N`` CSS
+#   px, scaling small diagrams UP as well as down (the SVG is
+#   ``width="100%"`` under an ``N px`` ``max-width``). It is a fixed output
+#   size, not a viewport. With no ``--size`` the CLI lays out in an 800x600
+#   fallback viewport and crops to the intrinsic bounding box.
+#
+# Because every ``--size`` render rescales the diagram, it also breaks the
+# deck figure-legibility gate's constant-glyph assumption
+# (``anvil/skills/deck/lib/figure_legibility.py`` reads a mermaid PNG as the
+# natural-size diagram rasterized at ``18px * scale`` per glyph) and would
+# raise false errors. The wrapper keeps the natural-size default on both
+# majors and maps ``width`` / ``height`` to ``--size`` only when a caller
+# asks for a size explicitly.
+
+# Releases of ``@mermaid-js/mermaid-cli`` the sizing flags below were verified
+# against. Keep in sync with ``check_renderer_deps`` in
+# ``scripts/install-anvil.sh`` and the renderer table in ``README.md``.
+MMDC_VERIFIED_VERSIONS = ("11.17.1", "12.2.0")
+
+# First major that replaced the ``--width`` / ``--height`` viewport with
+# ``--size``.
+MMDC_SIZE_FLAG_MAJOR = 12
+
+# 11.x viewport requested when the caller gives no size.
+MMDC_DEFAULT_WIDTH = 1600
+MMDC_DEFAULT_HEIGHT = 900
+
+# Seconds allowed for the ``mmdc --version`` probe. It only starts Node.
+_MMDC_VERSION_TIMEOUT_S = 30.0
+
+_MMDC_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+@functools.lru_cache(maxsize=None)
+def _mmdc_major_version(binary: str) -> Optional[int]:
+    """Return the major version of the ``mmdc`` binary at ``binary``.
+
+    Runs ``<binary> --version`` once per binary per process (the result is
+    cached): the flag prints the version and exits without launching
+    Chromium. Returns ``None`` when the binary cannot be run, times out, or
+    does not print a ``major.minor.patch`` version, so the caller falls back
+    to the legacy viewport flags.
+    """
+    try:
+        result = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=_MMDC_VERSION_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    match = _MMDC_VERSION_RE.search(result.stdout)
+    if match is None:
+        match = _MMDC_VERSION_RE.search(result.stderr)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def mmdc_sizing_args(
+    major: Optional[int],
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+) -> List[str]:
+    """Build the sizing flags ``mmdc`` of ``major`` accepts (issue #1769).
+
+    - ``major < 12`` (or unknown): ``--width W --height H``, the viewport.
+      An unspecified dimension falls back to ``1600x900``.
+    - ``major >= 12``: no sizing flag unless ``width`` or ``height`` was
+      given, then ``--size max(width, height)`` — the diagram's longest side
+      in CSS px, before ``--scale``.
+
+    Exported so the figurer docs and the tests pin the same flag set the
+    renderer builds.
+    """
+    if major is not None and major >= MMDC_SIZE_FLAG_MAJOR:
+        requested = [value for value in (width, height) if value is not None]
+        if not requested:
+            return []
+        return ["--size", str(max(requested))]
+    return [
+        "--width",
+        str(MMDC_DEFAULT_WIDTH if width is None else width),
+        "--height",
+        str(MMDC_DEFAULT_HEIGHT if height is None else height),
+    ]
+
+
+# Why an ``mmdc`` run failed, derived from what it printed on stderr.
+MMDC_FAILURE_ARGUMENT = "argument_error"
+MMDC_FAILURE_CHROMIUM_LAUNCH = "chromium_launch"
+MMDC_FAILURE_OTHER = "other"
+
+# commander reports a rejected command line as ``error: <reason>`` — ``error:
+# unknown option '--width'``, ``error: option '--scale <scale>' argument 'x'
+# is invalid`` — and exits before Chromium starts.
+_MMDC_ARGUMENT_ERROR_RE = re.compile(
+    r"error: (?:unknown option|unknown command|too many arguments|option |required option)"
+)
+# Puppeteer's diagnostics when the browser itself cannot start: not
+# downloaded to its cache, exits during launch (e.g. a missing system
+# library), or the sandbox cannot be set up.
+_MMDC_CHROMIUM_LAUNCH_RE = re.compile(
+    r"Could not find (?:chrome|Chrome|chromium)"
+    r"|Failed to launch the browser process"
+    r"|error while loading shared libraries"
+    r"|No usable sandbox"
+    r"|without --no-sandbox"
+)
+
+
+def classify_mmdc_failure(stderr: str) -> str:
+    """Classify why an ``mmdc`` render failed from its captured stderr.
+
+    Returns :data:`MMDC_FAILURE_ARGUMENT` when the CLI rejected the command
+    line (a defect in the caller's flag set — the browser was never
+    started), :data:`MMDC_FAILURE_CHROMIUM_LAUNCH` for a confirmed browser
+    setup failure, and :data:`MMDC_FAILURE_OTHER` for everything else.
+
+    A caller that skips on environment problems must skip only on
+    ``chromium_launch``. The 12.x regression went unnoticed precisely because
+    the deck smoke test skipped every non-zero ``mmdc`` exit as a "likely
+    Chromium launch failure".
+    """
+    if _MMDC_ARGUMENT_ERROR_RE.search(stderr):
+        return MMDC_FAILURE_ARGUMENT
+    if _MMDC_CHROMIUM_LAUNCH_RE.search(stderr):
+        return MMDC_FAILURE_CHROMIUM_LAUNCH
+    return MMDC_FAILURE_OTHER
+
+
+def _mmdc_failure_message(returncode: int, stderr: str, stdout: str) -> str:
+    """Format the :class:`RenderError` text for a non-zero ``mmdc`` exit."""
+    message = (
+        f"mmdc failed (exit {returncode}): {stderr.strip() or stdout.strip()}"
+    )
+    if classify_mmdc_failure(stderr) == MMDC_FAILURE_ARGUMENT:
+        message += (
+            " — the installed Mermaid CLI rejected the command line. Anvil "
+            f"verified {', '.join(MMDC_VERIFIED_VERSIONS)}; check `mmdc --version`."
+        )
+    return message
 
 
 # Default path to the shared Anvil mermaid theme (navy nodes, muted-grey
@@ -304,11 +514,13 @@ def render_mermaid_to_png(
     src_mmd: Path,
     out_png: Path,
     *,
-    width: int = 1600,
-    height: int = 900,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
     scale: int = 2,
     background_color: str = "white",
     config: Optional[Path] = None,
+    puppeteer_config: Optional[Path] = None,
+    timeout: Optional[float] = None,
 ) -> Path:
     """Render a Mermaid ``.mmd`` source to a PNG via the ``mmdc`` CLI.
 
@@ -321,10 +533,12 @@ def render_mermaid_to_png(
 
     The default flag set:
 
-    - ``--width 1600 --height 900`` — viewport the diagram renders INTO
-      (NOT the output canvas — mmdc crops the PNG to the diagram's intrinsic
-      bounding box after rendering, so small-node-count ``flowchart LR``
-      grammars still produce wide-thin output regardless of this value).
+    - sizing — version-dependent; see :func:`mmdc_sizing_args` and the
+      "Mermaid CLI version compatibility" note above. With the defaults the
+      PNG is the diagram's intrinsic bounding box on both supported majors:
+      11.x renders into a ``1600x900`` viewport (only a diagram wider than
+      that is scaled down), 12.x gets no sizing flag. Small-node-count
+      ``flowchart LR`` grammars therefore still produce wide-thin output.
     - ``--scale 2`` — multiplies the rendered SVG dimensions by 2 before PNG
       conversion. This is the load-bearing knob for legibility on the
       default deck theme: it doubles pixel density so a 784×102 thin strip
@@ -353,9 +567,13 @@ def render_mermaid_to_png(
         Output PNG path. Parent directory must exist (the figurer typically
         creates ``figures/`` ahead of calling).
     width, height:
-        Viewport dimensions in pixels. Defaults to ``1600x900``. Note: this
-        is the render viewport, not the output canvas — see the ``--scale``
-        note above for the legibility knob.
+        Optional sizing request in CSS pixels. ``None`` (the default) keeps
+        the diagram at natural size. On 11.x they are the viewport (an
+        unspecified one falls back to ``1600`` / ``900``); on 12.x they
+        collapse to ``--size max(width, height)``, which stretches the
+        diagram's longest side to exactly that many px. Prefer the default
+        for deck and slides figures: the deck figure-legibility gate assumes
+        a natural-size render.
     scale:
         Multiplier applied to the rendered SVG before PNG conversion. The
         default ``2`` is the issue-#545 fix: it doubles pixel density so
@@ -385,21 +603,19 @@ def render_mermaid_to_png(
     if not src_mmd.exists():
         raise FileNotFoundError(f"mermaid source not found: {src_mmd}")
 
-    if not check_mmdc_available():
+    binary = shutil.which("mmdc")
+    if binary is None:
         raise RenderError(MMDC_REMEDIATION)
 
     config_path = config if config is not None else DEFAULT_MERMAID_THEME
 
     cmd = [
-        "mmdc",
+        binary,
         "--input",
         str(src_mmd),
         "--output",
         str(out_png),
-        "--width",
-        str(width),
-        "--height",
-        str(height),
+        *mmdc_sizing_args(_mmdc_major_version(binary), width, height),
         "--scale",
         str(scale),
         "--backgroundColor",
@@ -408,13 +624,40 @@ def render_mermaid_to_png(
         str(config_path),
     ]
 
-    result = subprocess.run(
-        cmd, capture_output=True, text=True, check=False
-    )
+    effective_timeout = _resolve_timeout(timeout)
+    temp_puppeteer_dir: Optional[tempfile.TemporaryDirectory] = None
+    try:
+        if puppeteer_config is not None:
+            cmd.extend(["-p", str(puppeteer_config)])
+        elif _needs_chromium_no_sandbox():
+            temp_puppeteer_dir = tempfile.TemporaryDirectory(
+                prefix="anvil-mmdc-puppeteer-"
+            )
+            cfg_file = Path(temp_puppeteer_dir.name) / "puppeteer-config.json"
+            cfg_file.write_text(
+                json.dumps({"args": ["--no-sandbox"]}), encoding="utf-8"
+            )
+            cmd.extend(["-p", str(cfg_file)])
+
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=effective_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RenderError(
+                f"mmdc timed out after {effective_timeout:g}s"
+            ) from exc
+    finally:
+        if temp_puppeteer_dir is not None:
+            temp_puppeteer_dir.cleanup()
+
     if result.returncode != 0:
         raise RenderError(
-            f"mmdc failed (exit {result.returncode}): "
-            f"{result.stderr.strip() or result.stdout.strip()}"
+            _mmdc_failure_message(result.returncode, result.stderr, result.stdout)
         )
     return out_png
 
@@ -544,7 +787,7 @@ def check_auto_shrink_deps_available() -> bool:
 # Remediation message surfaced when ``Pillow`` and/or ``numpy`` are absent
 # and the memo render-gate's content-bbox-vs-canvas check (issue #395,
 # check 3 of the ``memo_image_dimensions`` dimension) is requested. The
-# check lives in ``anvil/lib/render_gate.py`` and is OPTIONAL: the gate
+# check lives in ``anvil/lib/render_gate/`` and is OPTIONAL: the gate
 # graceful-skips the bbox check (with this message as a ``reasons``
 # breadcrumb) while the stdlib header checks (pixel ceiling, aspect ratio,
 # declared-vs-actual) still run.
@@ -725,17 +968,10 @@ def check_wkhtmltopdf_available() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# XeLaTeX preflight (shared Markdown-substrate PDF render path)
+# XeLaTeX preflight
 # ---------------------------------------------------------------------------
 
-# Remediation message surfaced when ``xelatex`` is absent and the shared
-# ``anvil/lib/latex_render.py`` BRIEF-configured PDF path is requested.
-# Unlike the memo xelatex fallback (which uses the memo render chain and
-# requires soul.sty / footnotehyper.sty that pandoc 3.x emits), this path
-# uses the ``anvil-doc.cls`` base class directly and drives Markdown → LaTeX
-# via pandoc --to=latex only (not the full pandoc → PDF chain). The note about
-# mactex-no-gui is intentionally carried forward from the memo remediation so
-# operators have the full context in one place.
+# project-book reports these instructions when the XeLaTeX binary is missing.
 XELATEX_REMEDIATION = (
     "xelatex not found on PATH — required for the LaTeX-substrate PDF render path. "
     "Install via `brew install --cask mactex-no-gui` (macOS; note: mactex-no-gui "
@@ -749,22 +985,7 @@ XELATEX_REMEDIATION = (
 def check_xelatex_available() -> bool:
     """Return ``True`` if the ``xelatex`` binary is on PATH.
 
-    This is the preflight guard ``anvil/lib/latex_render.py`` runs before
-    invoking the shared Markdown-substrate XeLaTeX PDF render path
-    (``anvil-doc.cls`` + ``anvil-doc.tex.j2``). It mirrors the
-    ``check_mmdc_available`` (#65), ``check_pdfjam_available`` (#85), and
-    ``check_pandoc_available`` (#168) precedents: a pure ``shutil.which``
-    test that is unit-testable with a monkeypatched ``shutil.which`` and
-    requires no real TeX Live install at test time.
-
-    The XeLaTeX path is required (not optional): skills that declare
-    ``pdf_output: true`` in their BRIEF.md need this engine to produce
-    the PDF. Callers should return ``COMPILE_UNAVAILABLE`` (not raise) when
-    this returns ``False``, per the ``render_gate.py`` graceful-degrade
-    contract.
-
-    See also :data:`XELATEX_REMEDIATION` for the install story callers
-    should surface when this returns ``False``.
+    Callers can report :data:`XELATEX_REMEDIATION` when this returns ``False``.
     """
     return shutil.which("xelatex") is not None
 
@@ -778,14 +999,13 @@ def render_pdf_to_pngs(
     pdf: Path,
     out_dir: Path,
     dpi: int = 150,
+    *,
+    timeout: Optional[float] = None,
 ) -> List[Path]:
     """Convert a PDF to one PNG per page.
 
-    Default path: ``pdftoppm -r <dpi> -png <pdf> <out_dir>/page``, which
-    writes ``page-1.png``, ``page-2.png``, ... (one-indexed, no zero-pad).
-    Fallback path: ``pdf2image.convert_from_path`` — only attempted when
-    ``pdftoppm`` is not available AND the ``pdf2image`` module is
-    importable.
+    Runs ``pdftoppm -r <dpi> -png <pdf> <out_dir>/page``, which writes
+    ``page-1.png``, ``page-2.png``, ... (one-indexed, no zero-pad).
 
     Parameters
     ----------
@@ -805,8 +1025,7 @@ def render_pdf_to_pngs(
     Raises
     ------
     RenderError
-        If neither ``pdftoppm`` nor ``pdf2image`` is available, or the
-        chosen tool returns non-zero.
+        If ``pdftoppm`` is not on PATH, times out, or returns non-zero.
     FileNotFoundError
         If the input PDF does not exist.
     """
@@ -816,44 +1035,40 @@ def render_pdf_to_pngs(
         raise FileNotFoundError(f"PDF not found: {pdf}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if shutil.which("pdftoppm") is not None:
-        # Primary path.
-        cmd = [
-            "pdftoppm",
-            "-r",
-            str(dpi),
-            "-png",
-            str(pdf),
-            str(out_dir / "page"),
-        ]
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, check=False
-        )
-        if result.returncode != 0:
-            raise RenderError(
-                f"pdftoppm failed (exit {result.returncode}): "
-                f"{result.stderr.strip() or result.stdout.strip()}"
-            )
-        return _collect_page_pngs(out_dir)
-
-    # Fallback: pdf2image (Python wrapper around the same library).
-    try:
-        from pdf2image import convert_from_path  # type: ignore
-    except ImportError as exc:
+    effective_timeout = _resolve_timeout(timeout)
+    if shutil.which("pdftoppm") is None:
         raise RenderError(
-            "Neither pdftoppm (poppler-utils) nor pdf2image is "
-            "available. Install poppler "
-            "(`brew install poppler` / `apt-get install poppler-utils`) "
-            "or `pip install pdf2image`."
-        ) from exc
+            "pdftoppm (poppler-utils) not found on PATH. Install with "
+            "`brew install poppler` (macOS) or "
+            "`apt-get install poppler-utils` (Debian)."
+        )
 
-    images = convert_from_path(str(pdf), dpi=dpi)
-    out_paths: List[Path] = []
-    for i, image in enumerate(images, start=1):
-        path = out_dir / f"page-{i}.png"
-        image.save(str(path), "PNG")
-        out_paths.append(path)
-    return sorted(out_paths)
+    cmd = [
+        "pdftoppm",
+        "-r",
+        str(dpi),
+        "-png",
+        str(pdf),
+        str(out_dir / "page"),
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RenderError(
+            f"pdftoppm timed out after {effective_timeout:g}s"
+        ) from exc
+    if result.returncode != 0:
+        raise RenderError(
+            f"pdftoppm failed (exit {result.returncode}): "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+    return _collect_page_pngs(out_dir)
 
 
 def _collect_page_pngs(out_dir: Path) -> List[Path]:
@@ -884,6 +1099,8 @@ def render_pandoc_to_pdf(
     source_md: Path,
     out_pdf: Path,
     defaults: Optional[Path] = None,
+    *,
+    timeout: Optional[float] = None,
 ) -> Path:
     """Render a prose Markdown document to PDF via pandoc.
 
@@ -927,9 +1144,19 @@ def render_pandoc_to_pdf(
     if defaults is not None:
         cmd.extend(["--defaults", str(defaults)])
 
-    result = subprocess.run(
-        cmd, capture_output=True, text=True, check=False
-    )
+    effective_timeout = _resolve_timeout(timeout)
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RenderError(
+            f"pandoc timed out after {effective_timeout:g}s"
+        ) from exc
     if result.returncode != 0:
         raise RenderError(
             f"pandoc failed (exit {result.returncode}): "
@@ -973,10 +1200,15 @@ __all__ = [
     "AUTO_SHRINK_REMEDIATION",
     "DEFAULT_MARP_CONFIG",
     "DEFAULT_MERMAID_THEME",
+    "DEFAULT_RENDER_TIMEOUT_S",
     "IMAGE_LINT_REMEDIATION",
     "MEMO_RENDERER_REMEDIATION",
     "MMDC_LAUNCH_REMEDIATION",
     "MMDC_REMEDIATION",
+    "MMDC_VERIFIED_VERSIONS",
+    "MMDC_FAILURE_ARGUMENT",
+    "MMDC_FAILURE_CHROMIUM_LAUNCH",
+    "MMDC_FAILURE_OTHER",
     "PDFJAM_REMEDIATION",
     "XELATEX_REMEDIATION",
     "RenderError",
@@ -989,6 +1221,8 @@ __all__ = [
     "check_weasyprint_available",
     "check_wkhtmltopdf_available",
     "check_xelatex_available",
+    "classify_mmdc_failure",
+    "mmdc_sizing_args",
     "require_pdfjam",
     "render_marp_to_pdf",
     "render_mermaid_to_png",

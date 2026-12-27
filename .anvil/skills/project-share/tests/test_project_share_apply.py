@@ -105,12 +105,13 @@ class TestFullExportLayout(unittest.TestCase):
             self.assertIn("walk-to-highest", text)
             self.assertIn("`market-analysis.2`", text)
             self.assertIn("pinned-symlink", text)
-            # PDF sha256 present for deck; "no rendered PDF" for memo.
+            # PDF sha256 present for the packaged deck PDF; the memo
+            # (no PDF on disk) reads "no PDF included".
             deck_pdf = (
                 project / "series-a-deck" / "series-a-deck.2" / "deck.pdf"
             ).read_bytes()
             self.assertIn(hashlib.sha256(deck_pdf).hexdigest(), text)
-            self.assertIn("(no rendered PDF)", text)
+            self.assertIn("(no PDF included)", text)
 
     def test_verify_passes(self) -> None:
         with TemporaryDirectory() as td:

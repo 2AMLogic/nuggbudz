@@ -49,7 +49,7 @@ Other vision findings surface as `Finding` items with severity `major` / `minor`
   - If `main.tex` is the source, the PDF is produced by the convergence-loop compile that `paper-audit` already runs (`pdflatex`/`bibtex` rerun to the "Label(s) may have changed. Rerun" fixpoint, capped at 5 `pdflatex` passes — see `paper-audit.md` step 4); the vision critic reuses that `paper.pdf` when present and current.
   - If the source is Markdown (`main.md`), or no `pdflatex`-built PDF exists, the critic renders via `anvil.lib.render.render_pandoc_to_pdf(source_md, out_pdf)`.
 - **Per-page PNGs**: produced by `anvil.lib.render.render_pdf_to_pngs(pdf, out_dir, dpi=200)` from the PDF. Paper uses **200 DPI** by default (vs the deck's 150) — fine-grained axis-label and small-caption legibility evaluation needs the extra resolution at print scale.
-- **VLM**: Anthropic SDK by default; consumers without an API key inject a callback per `anvil/lib/vision.py`.
+- **VLM**: Anthropic SDK by default (`vlm_mode: sdk`), Gemini (`GEMINI_API_KEY` / `GOOGLE_API_KEY`) or headless `agy` fallback per `anvil/lib/vision.py`; consumers without an API key either inject a callback (`vlm_mode: callback`) or let the invoking agent act as the VLM (`vlm_mode: agent`, step 5).
 
 ## Outputs
 
@@ -58,7 +58,8 @@ Other vision findings surface as `Finding` items with severity `major` / `minor`
   pages/
     page-1.png, page-2.png, ...    Per-page PNGs at 200 DPI (configurable)
   _review.json                     Canonical schema, kind=vision, rendered_artifact=paper.pdf
-  _meta.json                       { critic, role, started, finished, model, scorecard_kind }
+  _meta.json                       { critic, role, started, finished, model, vlm_mode, scorecard_kind }
+                                   vlm_mode: sdk | callback | agent (when agent, model = the agent's actual model id)
   _progress.json                   { version, thread, phases.vision.{state,started,completed} }
 ```
 
@@ -86,6 +87,7 @@ Other vision findings surface as `Finding` items with severity `major` / `minor`
      "started": "<ISO>",
      "finished": null,
      "model": "claude-opus-4-7-20251022",
+     "vlm_mode": "sdk",
      "schema_version": 1,
      "scorecard_kind": "machine-summary"
    }
@@ -148,7 +150,9 @@ Other vision findings surface as `Finding` items with severity `major` / `minor`
        ),
    )
    ```
-   Consumers without an Anthropic API key (CI, offline development) construct the critic with a `callback=` instead — this is the path the `paper-vision` unit tests use.
+   Consumers without an Anthropic API key (CI, offline development) construct the critic with a `callback=` instead — this is the path the `paper-vision` unit tests use. When `ANTHROPIC_API_KEY` is unset, `VisionCritic` automatically falls back to Gemini (`GEMINI_API_KEY` / `GOOGLE_API_KEY`) or headless `agy -p ... --output-format json` when `agy` is on PATH.
+
+   **Agent-as-VLM (supported, no API key)**: the invoking agent can be the VLM (`vlm_mode: "agent"`). It views the per-page PNGs via `read_file`, uses `build_prompt(pub_rubric)` output as its rubric, and writes `_review.json` itself in the callback payload shape, then wraps it with the same `Review` validation (`rendered_artifact="paper.pdf"`). Set `vlm_mode` to `"agent"` in `_meta.json` and record the agent's actual model id in `model`. The staged-sidecar flow is unchanged.
 
 6. **Write `_review.json`**:
    - The constructor in step 5 already validated the `Review`.
@@ -168,11 +172,13 @@ Other vision findings surface as `Finding` items with severity `major` / `minor`
 
 - **LaTeX toolchain** (LaTeX source path): a TeX distribution providing `pdflatex` + `bibtex` (TeX Live / MacTeX). This is already a `paper-audit` dependency.
 - **pandoc** (Markdown source path): `brew install pandoc` (macOS) / `apt-get install pandoc` (Debian). Used by `anvil.lib.render.render_pandoc_to_pdf`.
-- **pdftoppm** (poppler): `brew install poppler` (macOS) / `apt-get install poppler-utils` (Debian). The `anvil.lib.render` helper falls back to `pdf2image` if installed.
+- **pdftoppm** (poppler): `brew install poppler` (macOS) / `apt-get install poppler-utils` (Debian).
 
 ## VLM dependencies
 
-- **Anthropic SDK** (default path): `pip install anthropic`. The default model is `claude-opus-4-7-20251022`; pass a different `model=` to override.
+- **Anthropic SDK** (default path when `ANTHROPIC_API_KEY` is set): `pip install anthropic`. The default model is `claude-opus-4-7-20251022`; pass a different `model=` to override.
+- **Gemini API** (zero-dep stdlib fallback): set `GEMINI_API_KEY` or `GOOGLE_API_KEY` (or pass `provider="gemini"` / `model="gemini-2.5-pro"`). Uses stdlib `urllib.request`.
+- **Headless `agy` CLI / Agent-as-VLM** (`vlm_mode: "agent"`): when neither API key is set, `VisionCritic` falls back to `agy -p ... --output-format json` if `agy` is on PATH, or the invoking agent can inspect the PNGs directly via `read_file` and write `_review.json` (`vlm_mode: "agent"`).
 - **No SDK required** (callback path): consumers without an API key inject a `callback=` per `anvil/lib/vision.py`. This is the path the paper-vision unit tests use.
 
 ## Aggregation behavior

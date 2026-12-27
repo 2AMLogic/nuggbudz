@@ -49,9 +49,15 @@ Quality gates live at per-thread convergence (each thread's own `review` +
 - **EMPTY threads** (no version dir) and threads whose resolved version dir
   lacks the chapter file get a generated **placeholder chapter** — the master
   document always compiles, even during early project phases.
-- Threads **not at READY/AUDITED**, or whose review score is **below the
-  advance threshold**, generate a **warning** in `BOOK_REPORT.md` — never a
-  compile block.
+- Threads **not at READY/AUDITED**, a review score **below the advance
+  threshold**, a review that **carries a critical flag**, or an
+  audit that is **flagged or cannot be read** generate a **warning** in
+  `BOOK_REPORT.md` — never a compile block.
+- A staged version **no critic has read yet** (revised since its last
+  review/audit, or pinned behind the version that was reviewed) is staged
+  like any other and reported on its own state — it never inherits another
+  version's score or audit (see "Critic evidence is tied to the staged
+  version" below).
 
 The only hard failures are structural: a marker-guard refusal, a path
 collision, an `order` slug missing from `documents:`, or xelatex absent.
@@ -61,9 +67,9 @@ collision, an `order` slug missing from `documents:`, or xelatex absent.
 - **Resolves** each thread's current version via the canonical resolver
   (`anvil/lib/latest_resolution.py::resolve_latest`): pinned `.latest` symlink
   > real `.latest` dir > walk-to-highest.
-- **Derives** each thread's lifecycle state from its version-dir
-  `_progress.json` (and a clean `.audit` sibling promotes it to AUDITED),
-  reads the review score from the highest-N `.review` sibling (numerator via
+- **Derives** each thread's lifecycle state from the staged version's own
+  critic siblings (see "How a chapter's state is derived" below), reads the
+  review score from that version's own `.review` sibling (numerator via
   `anvil/lib/critics.py`, denominator + threshold from the sibling's
   `_meta.json` version stamp), and notes the audit state.
 - **Stages** one `<slug>.tex` per chapter into `chapters_dir` (in declared
@@ -72,11 +78,71 @@ collision, an `order` slug missing from `documents:`, or xelatex absent.
   is a **marker-guarded blow-away rebuild** —
   stale chapters from threads removed from `order` disappear by construction.
 - **Compiles** the consumer `master_doc` with **two-pass XeLaTeX** via
-  `anvil/lib/render_gate.py::compile_and_gate` (the skill does not roll its
+  `anvil/lib/render_gate/compile_and_gate.py::compile_and_gate` (the skill does not roll its
   own LaTeX invocation) and writes `out_pdf`.
 - **Reports** `BOOK_REPORT.md`: a per-thread table (slug, resolved version,
   state, score/44, audit state, recommended next command) plus a "Build
   warnings" section.
+
+### Critic evidence is tied to the staged version (#1629)
+
+A critic sibling records the result for exactly one version — the one whose
+directory name it extends (`<slug>.3.audit/` audits `<slug>.3/`;
+`anvil/lib/snippets/version_layout.md`). The report therefore judges the
+staged chapter **only on its own siblings**: `<staged version>.review/` and
+`<staged version>.audit/` are the sole inputs to its Score and Audit cells,
+its state, its quality warnings and its next command.
+
+The thread's most recent review and audit stay visible when they describe a
+*different* version, in parentheses and tagged with that version:
+
+```
+| Thread | Version | State | Score | Audit | Next command |
+|--------|---------|-------|-------|-------|--------------|
+| `01-childhood` | .2 | REVISED | — (.1: 42/44) | — (.1: clean) | /anvil:memoir-review |
+```
+
+Read that row as: `.2` is staged, nothing has reviewed or audited `.2`, and
+the 42/44 + clean audit belong to `.1`. Two layouts produce it — a chapter
+**revised after its audit** (the new version has no siblings yet), and a
+`.latest` **pin** at a version other than the one last reviewed (the
+parenthesised version is then *newer* than the staged one). A legend line
+under the table repeats the rule whenever a parenthesised result appears.
+
+Both current and historical evidence come from real critic directories.
+The collector skips critic-directory symlinks and follows chapter version pins.
+For a real `<slug>.latest/` directory, the matching siblings are real
+`<slug>.latest.review/` and `<slug>.latest.audit/` directories.
+
+### How a chapter's state is derived (#1680)
+
+A chapter's state is read from the staged version's own critic siblings;
+only a version no critic has reviewed falls back to its `_progress.json`.
+The draft and revise commands record
+only `draft`, `revise` and `figures` in the version directory; review and
+audit record their phase in their own sibling's `_progress.json`
+(`anvil/lib/snippets/progress.md`). Reading a review phase from the version
+directory never showed one, so a chapter that was reviewed and audited came
+out DRAFTED — or REVISED, once revised — with a "has not converged" warning
+and a recommendation to run a review that already existed.
+
+| The staged version's own siblings | State | Next command |
+|---|---|---|
+| No `.review` | From the version directory's `_progress.json`: DRAFTED, or REVISED once a revise command wrote it | review |
+| `.review` does not advance | REVIEWED | revise |
+| `.review` advances, but `.audit` is missing, flagged or unreadable — or a `.corpus-audit` sibling is not clean | READY | audit |
+| `.review` advances, `.audit` is clean, and `.corpus-audit` (when present) is clean | AUDITED | — |
+
+A review **advances** when its score is at or above the `advance_threshold`
+stamped in its `_meta.json`, it carries no critical flag — a
+`pending_dependency` marker included, since an unresolved marker withholds
+READY/AUDITED (`anvil/lib/convergence.py`) — and it marks no rubric
+dimension critical. A review whose score or threshold cannot be read does
+not advance.
+
+The Audit column shows the `.audit` sibling alone. The build warnings name
+what holds a chapter back: a review carrying a critical flag, and
+an audit or corpus audit that is flagged or cannot be read.
 
 ## Configuration (BRIEF.md `build:` block — all optional)
 
@@ -173,12 +239,12 @@ compiled `book.pdf`, and the `BOOK_REPORT.md` provenance report.
 
 ## Lib primitives composed
 
-- `anvil/lib/project_brief.py` — `load_project_brief_strict` for the
+- `anvil/lib/project_brief/` — `load_project_brief_strict` for the
   `documents:` list and default ordering.
 - `anvil/lib/latest_resolution.py` — `resolve_latest(thread_dir, slug)` per
   thread.
 - `anvil/lib/render.py` — `check_xelatex_available()` + `XELATEX_REMEDIATION`.
-- `anvil/lib/render_gate.py` — `compile_and_gate` (two-pass LaTeX + gate).
+- `anvil/lib/render_gate/` — `compile_and_gate` (two-pass LaTeX + gate).
 - `anvil/lib/critics.py` — `load_review` + `aggregate` for review scores.
 - Skill-local `lib/`: `config.py` (BookConfig + `build:` parser), `collect.py`
   (per-thread resolution + state + score + audit), `stage.py` (marker-guarded
@@ -205,13 +271,17 @@ per the #367 / #372 precedent):
 
 - `test_project_book_config.py` — `build:` parsing + defaults + malformed shapes.
 - `test_project_book_collect.py` — `.latest` precedence, state derivation,
-  score/audit reading, EMPTY detection.
+  score/audit reading, EMPTY detection, and the #1629 rule that only the
+  staged version's own siblings feed its state (revised-after-audit, pinned
+  behind an audit, real `.latest` dir).
 - `test_project_book_stage.py` — chapter copy, placeholder generation, marker
   guard, gitignore suggestion.
-- `test_project_book_compile.py` — xelatex-missing hard error, two-pass compile,
-  PDF relocation, gate failure passthrough.
+- `test_project_book_compile.py` — xelatex-missing hard error, master-only
+  placeholder scan (#1613), two-pass compile, PDF relocation, gate failure
+  passthrough.
 - `test_project_book_report.py` — table rows, warnings section, excluded slugs,
-  report written at project root.
+  report written at project root, other-version results rendered in
+  parentheses with their version + legend (#1629).
 - `test_project_book_dry_run.py` — SHA-256 snapshot: dry-run leaves the tree
   byte-identical.
 - `test_project_book_idempotent.py` — re-run same layout; stale chapter removal;

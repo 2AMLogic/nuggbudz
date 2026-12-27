@@ -26,6 +26,10 @@ Covers the acceptance criteria from #1198:
   ``_progress.json.metadata.claim_ledger_summary``.
 - The CLI ``check`` / ``mark-verified`` / ``new`` subcommands round-trip
   and use the documented exit codes.
+- Table parsing is delegated to
+  ``anvil.lib.provenance_anchor.parse_provenance_table`` and keeps only
+  the first conforming claim table, so a later table or a legend table
+  yields no phantom claim rows (issue #1615).
 
 This file is named ``test_essay_claim_ledger.py`` (not a generic
 ``test_claim_ledger.py``) to avoid the cross-skill pytest filename
@@ -46,7 +50,10 @@ _REPO_ROOT = _HERE.parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from anvil.lib.provenance_anchor import repoint_drifted_anchors  # noqa: E402
+from anvil.lib.provenance_anchor import (  # noqa: E402
+    parse_provenance_table,
+    repoint_drifted_anchors,
+)
 from anvil.skills.essay.lib.claim_ledger import (  # noqa: E402
     KIND_CORPUS,
     KIND_DERIVED,
@@ -78,6 +85,20 @@ LEGACY_LEDGER = """# Claim provenance
 | Claim | Source file | Line range | Notes |
 |---|---|---|---|
 | "The factory burned down" | transcripts/nita3.txt | 9-9 | verbatim recall |
+"""
+
+MULTI_TABLE_LEDGER = """| Claim | Kind | Source file | Line range | Anchor | Verified against | Verified at | Notes |
+|---|---|---|---|---|---|---|---|
+| Alpha shipped in 2019 | corpus | notes/a.md | 3-4 | "shipped in 2019" |  |  |  |
+
+| Claim | Kind | Source file | Line range | Anchor | Verified against | Verified at | Notes |
+|---|---|---|---|---|---|---|---|
+| Beta has 12 records | derived | refs/beta.csv |  |  | refs/beta.csv | 2 |  |
+
+| Status | Meaning |
+|---|---|
+| NEVER_VERIFIED | no pass has checked the row |
+| VERIFIED_CURRENT | checked at the current version |
 """
 
 
@@ -137,6 +158,54 @@ class TestParsing:
         path = _write(tmp_path / "provenance.md", text)
         ledger = parse_claim_ledger(path)
         assert ledger.rows[0].kind is None
+
+
+class TestParserDelegation:
+    """``parse_claim_ledger`` is an adapter over
+    ``anvil.lib.provenance_anchor.parse_provenance_table`` (issue #1615)
+    that keeps only the FIRST conforming claim table -- the documented
+    one-ledger-per-thread shape -- so the two parsers one
+    ``essay-review`` pass runs over the same file agree on the ledger's
+    rows and a later table or legend yields no phantom rows."""
+
+    def test_later_tables_are_not_read_as_claim_rows(self, tmp_path: Path) -> None:
+        path = _write(tmp_path / "provenance.md", MULTI_TABLE_LEDGER)
+        ledger = parse_claim_ledger(path)
+        assert [(r.line_no, r.claim) for r in ledger.rows] == [
+            (3, "Alpha shipped in 2019")
+        ]
+        report = check_claim_ledger(path, [tmp_path])
+        assert report["total_rows"] == 1
+        assert report["priority_lines"] == [3]
+
+    def test_mark_verified_only_stamps_first_table_rows(self, tmp_path: Path) -> None:
+        path = _write(tmp_path / "provenance.md", MULTI_TABLE_LEDGER)
+        before = path.read_text().splitlines()
+        result = mark_verified(path, [3, 7, 11], "essay-review v1", 1)
+        assert result["updated"] == [3]
+        after = path.read_text().splitlines()
+        assert after[2] == (
+            "| Alpha shipped in 2019 | corpus | notes/a.md | 3-4 | "
+            '"shipped in 2019" | essay-review v1 | 1 |  |'
+        )
+        assert after[:2] == before[:2]
+        assert after[6:] == before[6:]
+
+    @pytest.mark.parametrize("text", [FULL_LEDGER, LEGACY_LEDGER, MULTI_TABLE_LEDGER])
+    def test_first_table_matches_provenance_anchor_parser(
+        self, tmp_path: Path, text: str
+    ) -> None:
+        path = _write(tmp_path / "provenance.md", text)
+        lib_rows = [
+            (r.line_no, r.claim, r.source_file, r.line_range_raw, r.anchor, r.notes)
+            for r in parse_provenance_table(path).rows
+            if r.table_index == 0
+        ]
+        ledger_rows = [
+            (r.line_no, r.claim, r.source_file, r.line_range_raw, r.anchor, r.notes)
+            for r in parse_claim_ledger(path).rows
+        ]
+        assert ledger_rows == lib_rows
 
 
 class TestVerificationQueries:

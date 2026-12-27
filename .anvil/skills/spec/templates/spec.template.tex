@@ -53,7 +53,9 @@
 % same named constant stated with a different value in another section (the
 % block-time-floor 3s-vs-5s / ring-size-byte-count drift the gate exists to
 % prevent). The marker works on its own line OR as a trailing table-row
-% comment (everything before the "%" is ignored):
+% comment (the marker's "%" must be the first unescaped "%" on its line,
+% so it opens the TeX comment; marker text inside an existing comment is
+% ignored, and a literal "\%" earlier in the row is fine):
 %
 %   % anvil-const: name=block_time_floor value=3 unit=s
 %

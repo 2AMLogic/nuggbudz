@@ -21,6 +21,7 @@ filename-collision across skills (see #58).
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -33,8 +34,10 @@ _REPO_ROOT = _HERE.parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from anvil.lib.review_schema import CriticalFlag, Finding  # noqa: E402
 from anvil.skills.report.lib.audit_flags import (  # noqa: E402
     CRITICAL_FLAG_AUDIT_UNREACHABLE_EXTERNAL_CITATION,
+    DEFAULT_FETCH_TOOL,
     FindingsRow,
     detect_unreachable_external_citations,
     is_external_url,
@@ -236,7 +239,7 @@ def test_empty_rows_returns_none() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_report_audit_command_spec_documents_new_flag() -> None:
+def _report_audit_command_text() -> str:
     cmd = (
         _REPO_ROOT
         / "anvil"
@@ -245,11 +248,139 @@ def test_report_audit_command_spec_documents_new_flag() -> None:
         / "commands"
         / "report-audit.md"
     )
-    text = cmd.read_text()
+    return cmd.read_text()
+
+
+def _step_10_unreachable_citation_bullet() -> str:
+    """The step-10 list item for this flag.
+
+    Step 10 gives each audit-side critical flag one list item on one
+    physical line, so the item for this flag is the single line that
+    opens with its title.
+    """
+    bullets = [
+        line
+        for line in _report_audit_command_text().splitlines()
+        if line.lstrip().startswith("- Unreachable external citation")
+    ]
+    assert len(bullets) == 1, bullets
+    return bullets[0]
+
+
+def test_report_audit_command_spec_documents_new_flag() -> None:
+    text = _report_audit_command_text()
     assert "audit_unreachable_external_citation" in text
     # The agent note rider is in place (extends "Quantify your
     # coverage").
     assert "no longer graceful degradation" in text
+    # Step 10 itself carries the flag (not only the agent note).
+    assert (
+        "audit_unreachable_external_citation"
+        in _step_10_unreachable_citation_bullet()
+    )
+
+
+def test_report_audit_step_10_names_the_detector() -> None:
+    """Step 10 calls this module instead of restating its rule (#1639).
+
+    The three sibling detector-backed flags in step 10 name their
+    function as ``Detector: `<path>::<function>(...)```; this flag had
+    a tested detector that no command reached, so the rule that decided
+    real audits was an untested prose copy. The expected string is built
+    from the function object so a rename cannot leave the command
+    pointing at a name that no longer exists.
+    """
+    bullet = _step_10_unreachable_citation_bullet()
+    assert (
+        "Detector: `anvil/skills/report/lib/audit_flags.py::"
+        f"{detect_unreachable_external_citations.__name__}("
+    ) in bullet
+    # The auditor has to build the detector's input, so the row type is
+    # spelled out where the call is made. Built from the dataclass, so a
+    # field added to (or renamed in) ``FindingsRow`` fails here until the
+    # command says how to fill it.
+    row_fields = ", ".join(f.name for f in dataclasses.fields(FindingsRow))
+    assert f"`{FindingsRow.__name__}({row_fields})`" in bullet
+
+
+def test_report_audit_step_10_documents_fetch_tool_setting() -> None:
+    """``ANVIL_FETCH_TOOL`` is documented where the detector is called.
+
+    #1590 added the setting so a non-Claude harness records its own
+    fetch tool; before #1639 no command reached the function that reads
+    it, and step 10 told the auditor to write a hard-coded
+    ``WebFetch`` entry by hand.
+    """
+    bullet = _step_10_unreachable_citation_bullet()
+    assert "`ANVIL_FETCH_TOOL`" in bullet
+    assert f"`{DEFAULT_FETCH_TOOL}`" in bullet
+    assert '{tool: "WebFetch"' not in bullet
+
+
+def test_report_audit_step_10_requires_bare_url_cited_source() -> None:
+    """Step 10 tells the auditor to hand the detector the bare URL.
+
+    ``is_external_url`` matches a scheme at the *start* of the cell
+    (pinned by ``test_is_external_url_rejects_parenthesized_and_in_tree``),
+    so a ``Cited source`` cell written as a Markdown link or a labelled
+    URL would stop raising the flag if it were passed through verbatim.
+    The instruction is what keeps the customer-facing gate firing on
+    those rows.
+    """
+    bullet = _step_10_unreachable_citation_bullet()
+    assert "bare URL" in bullet
+    url = "https://example.com/gartner-2025"
+    flag = detect_unreachable_external_citations([_row(4, cited=url)])
+    assert flag is not None
+    assert flag.tool_calls[0]["args"]["url"] == url
+
+
+def test_step_10_maps_detector_evidence_to_flag_and_finding(monkeypatch) -> None:
+    """The verdict cites the rows. Structured reviews keep fetches on the finding."""
+    bullet = _step_10_unreachable_citation_bullet()
+    assert "`verdict.md`" in bullet
+    assert "`evidence.md`" in bullet
+    assert "`originating_rows`" in bullet
+    assert "`tool_calls`" in bullet
+    assert "`critical_flags[].evidence_span`" in bullet
+    assert "`findings[].tool_calls`" in bullet
+
+    monkeypatch.setenv("ANVIL_FETCH_TOOL", "search_web")
+    rows = [
+        _row(1, cited="refs/perf-2026-04.csv", verified="yes"),
+        _row(
+            2,
+            cited="https://example.com/a",
+            verified="n/a — source not accessible to auditor",
+        ),
+        _row(3, cited="(none — uncited)", verified="NO"),
+        _row(4, cited="https://example.com/b"),
+    ]
+    result = detect_unreachable_external_citations(rows)
+    assert result is not None
+    row_refs = ", ".join(f"#{n}" for n in result.originating_rows)
+    flag = CriticalFlag(
+        type=result.type,
+        justification=result.justification,
+        evidence_span=f"findings.md rows {row_refs}",
+    )
+    finding = Finding(
+        severity="blocker",
+        rationale=result.justification,
+        suggested_fix="Supply the cited sources under refs/ or remove the claims.",
+        evidence_span=flag.evidence_span,
+        tool_calls=list(result.tool_calls),
+    )
+    assert flag.type == CRITICAL_FLAG_AUDIT_UNREACHABLE_EXTERNAL_CITATION
+    assert finding.evidence_span == flag.evidence_span == "findings.md rows #2, #4"
+    assert finding.tool_calls is not None
+    recorded_fetches = [
+        (call.tool, call.args["url"], call.result_summary) for call in finding.tool_calls
+    ]
+    assert recorded_fetches == [
+        ("search_web", "https://example.com/a", "unreachable"),
+        ("search_web", "https://example.com/b", "unreachable"),
+    ]
 
 
 def test_report_rubric_documents_new_flag() -> None:
@@ -278,3 +409,22 @@ def test_critical_flag_constant_value_matches_pinned_name() -> None:
         CRITICAL_FLAG_AUDIT_UNREACHABLE_EXTERNAL_CITATION
         == "audit_unreachable_external_citation"
     )
+
+
+def test_tool_name_override_and_env(monkeypatch) -> None:
+    """tool_name kwarg and ANVIL_FETCH_TOOL allow non-Claude harnesses to record their tool."""
+    rows = [_row(7, cited="https://example.com/missing.pdf")]
+
+    flag_param = detect_unreachable_external_citations(rows, tool_name="search_web")
+    assert flag_param is not None
+    assert flag_param.tool_calls[0]["tool"] == "search_web"
+
+    monkeypatch.setenv("ANVIL_FETCH_TOOL", "curl")
+    flag_env = detect_unreachable_external_citations(rows)
+    assert flag_env is not None
+    assert flag_env.tool_calls[0]["tool"] == "curl"
+
+    # Explicit parameter wins over env var.
+    flag_explicit = detect_unreachable_external_citations(rows, tool_name="WebFetch")
+    assert flag_explicit is not None
+    assert flag_explicit.tool_calls[0]["tool"] == "WebFetch"

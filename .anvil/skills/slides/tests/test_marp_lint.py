@@ -1,10 +1,11 @@
-"""Tests for ``anvil.skills.slides.lib.marp_lint``.
+"""Tests for the shared Marp lint (``anvil.lib.marp_lint``), run from the
+slides skill.
 
-The slides-side ``marp_lint`` is a re-export of the deck-side module (see
-``anvil/skills/slides/lib/marp_lint.py``). These tests run the same fixtures
-through the slides-side entry point to confirm:
+The slides skill ships no copy of the lint: it imports the shared module in
+``anvil/lib/marp_lint.py`` directly, the same module the deck skill uses.
+These tests run the same fixtures as the deck-side tests through it to confirm:
 
-1. The re-export gives the slides skill identical behaviour to the deck skill.
+1. The lint gives the slides skill identical behaviour to the deck skill.
 2. The fixtures appropriate to a slides-style talk (academic/conference) still
    trigger the right finding counts under the shared heuristic — the lint is
    renderer-pinned (Marp), not skill-pinned, so the same overflow patterns are
@@ -32,17 +33,17 @@ _FIXTURES = _HERE / "fixtures" / "marp_lint"
 
 
 class TestSlidesMirror(unittest.TestCase):
-    """The slides-side re-export must expose the same public surface."""
+    """The shared lint exposes the public surface the slides skill relies on."""
 
     def test_public_api(self) -> None:
         # AC1 contract: lint_deck + LintResult + structured Findings.
         self.assertTrue(callable(lint_deck))
         self.assertTrue(callable(lint_source))
-        # The slides skill mirrors the deck skill's marp_lint module, so
-        # whatever rules the deck side ships also appear here. The contract
-        # this test pins is the marp-vscode-ported rule (the one with a
-        # tracked ``UPSTREAM_SHA``); Anvil-original rules grow the tuple
-        # additively as they land in the deck skill.
+        # The slides and deck skills import the same shared module, so the
+        # rules are the same for both. The contract this test pins is the
+        # marp-vscode-ported rule (the one with a tracked ``UPSTREAM_SHA``);
+        # Anvil-original rules grow the tuple additively as they land in the
+        # deck skill.
         self.assertIn("slide-content-overflow", PORTED_RULES)
         # The upstream SHA pin is shared between deck and slides.
         self.assertTrue(UPSTREAM_SHA)
@@ -102,11 +103,11 @@ class TestEscapeHatchDisabled(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # inline-display-style-dropped — mirrors deck-side TestInlineDisplay* classes.
 #
-# Pins the slides-side re-export's behaviour for the rule landed by deck PR
-# #134 (issue #128). The lint module is a re-export shim
-# (``anvil/skills/slides/lib/marp_lint.py``), so these tests guard against
-# any silent divergence between the deck source of truth and the slides
-# import path — fixtures are byte-identical to the deck-side ones.
+# Pins the shared lint's behaviour for the slides skill on the rule landed by
+# deck PR #134 (issue #128). The slides and deck skills import the same module
+# (``anvil/lib/marp_lint.py``), and these tests hold the slides skill to the
+# findings the deck-side tests assert — fixtures are byte-identical to the
+# deck-side ones.
 # ---------------------------------------------------------------------------
 
 
@@ -265,17 +266,48 @@ marp: true
 
 
 class TestPortedRulesIncludesInlineDisplay(unittest.TestCase):
-    """The slides-side ``PORTED_RULES`` re-export advertises the new rule.
+    """``PORTED_RULES`` advertises the new rule for the slides skill.
 
-    Mirrors the deck-side assertion: the re-export shim must surface every
-    rule the deck source-of-truth ships, so the slides skill's lint and the
-    deck skill's lint stay behaviourally identical.
+    Mirrors the deck-side assertion: the shared lint ships every rule to both
+    skills, so the slides skill's lint and the deck skill's lint stay
+    behaviourally identical.
     """
 
     def test_rule_name_in_ported_rules(self) -> None:
         self.assertIn("inline-display-style-dropped", PORTED_RULES)
         self.assertIn("slide-content-overflow", PORTED_RULES)
         self.assertIn("figure-italic-supporting-line-too-long", PORTED_RULES)
+
+
+class TestImageOnlySlideInfo(unittest.TestCase):
+    """Issue #1368: image-only slides get an ``info``, never a warning."""
+
+    _FM = "---\nmarp: true\n---\n\n"
+
+    def test_image_only_slide_emits_exactly_one_info(self) -> None:
+        src = self._FM + "![bg fit](figures/slide-01.png)\n\n<!--\nPage text\n-->\n"
+        result = lint_source(src)
+        self.assertEqual(len(result.infos), 1)
+        self.assertEqual(result.infos[0].message, "image-only slide — lint not applicable")
+        self.assertEqual((len(result.errors), len(result.warnings)), (0, 0))
+
+    def test_mixed_deck_only_flags_image_only_slide(self) -> None:
+        src = (
+            self._FM
+            + "# Real slide\n\n- one\n- two\n\n---\n\n"
+            + "![bg](figures/slide-02.png)\n"
+        )
+        result = lint_source(src)
+        self.assertEqual([f.slide for f in result.infos], [2])
+        self.assertEqual((len(result.errors), len(result.warnings)), (0, 0))
+
+    def test_slide_with_text_beside_bg_image_is_not_image_only(self) -> None:
+        src = self._FM + "![bg right:40%](x.png)\n\n# Heading\n"
+        self.assertEqual(lint_source(src).infos, [])
+
+    def test_non_bg_image_is_not_image_only(self) -> None:
+        src = self._FM + "![diagram](figures/d.png)\n"
+        self.assertEqual(lint_source(src).infos, [])
 
 
 if __name__ == "__main__":

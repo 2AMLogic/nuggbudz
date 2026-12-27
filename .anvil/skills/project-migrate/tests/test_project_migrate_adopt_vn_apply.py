@@ -16,7 +16,7 @@ import subprocess
 import pytest
 
 from _fixtures import ENROLL_OPERATOR_BRIEF, build_vn_report_dirs
-from _project_migrate_skill_lib import apply_mod, orchestrate
+from _project_migrate_skill_lib import apply_mod, detect, orchestrate
 from anvil.lib.testing import tree_hash as _tree_digest
 
 run_adopt_vn = orchestrate.run_adopt_vn
@@ -176,6 +176,50 @@ class TestGit:
             "reports/reports.3/report.md",
         ).stdout.splitlines()
         assert log == ["adopt", "pre-adoption"]
+
+
+class TestDefaultMigrateAfterAdopt:
+    """Issue #1669: ``--adopt-vn --apply`` leaves a nested, BRIEF-bearing
+    project whose bodies are ``report.md`` (never renamed — the #408
+    carve-out). A default ``project-migrate`` run must agree that the
+    tree is migrated: the dry run plans nothing, and ``--apply`` is a
+    zero-diff no-op. Before the fix the detector read ``report.md`` as
+    pre-#295 evidence, so the default run planned
+    ``report.md → <slug>.md`` for every version — a rename that silently
+    disabled the report skill's critics."""
+
+    def test_dry_run_plans_nothing_after_adopt_apply(self, tmp_path):
+        reports = build_vn_report_dirs(tmp_path)
+        project = reports.parent
+        adopted = run_adopt_vn(reports, apply=True)
+        assert adopted.success, adopted.report
+
+        assert detect.detect_shape(project) is detect.Shape.FULLY_MIGRATED
+
+        dry = orchestrate.run(project)
+        assert dry.success, dry.report
+        assert "already in the fully-migrated shape" in dry.report
+        assert "Rename body" not in dry.report
+        assert all(
+            doc.is_noop for doc in dry.plan.documents
+        ), [doc.notes for doc in dry.plan.documents]
+
+    def test_apply_is_zero_diff_after_adopt_apply(self, tmp_path):
+        reports = build_vn_report_dirs(tmp_path)
+        project = reports.parent
+        adopted = run_adopt_vn(reports, apply=True)
+        assert adopted.success, adopted.report
+        after_adopt = _tree_digest(project)
+
+        result = orchestrate.run(project, apply=True)
+        assert result.success, result.report
+        assert _tree_digest(project) == after_adopt
+
+        # Bodies still carry the name the report skill's commands and
+        # libs look for (<thread>.{N}/report.md).
+        for n in (1, 2, 3, 5):
+            assert (reports / f"reports.{n}" / "report.md").is_file()
+            assert not (reports / f"reports.{n}" / "reports.md").exists()
 
 
 class TestRollback:

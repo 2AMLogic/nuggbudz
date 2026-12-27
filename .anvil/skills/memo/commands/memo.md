@@ -24,7 +24,7 @@ A single command that an operator (or orchestrating agent) runs to see the state
 2. Group by slug. For each slug, identify:
    - The latest `N` for which `<slug>.{N}/` exists.
    - Which sibling critic dirs exist at that `N`.
-   - The verdict (advance/block, total /44, critical flags) from `<slug>.{N}.review/verdict.md` if present.
+   - The verdict (advance/block, total /44, critical flags) from `<slug>.{N}.review/verdict.md` if present, and the review's `_meta.json` `advance_threshold` (the fallback threshold for the advance-threshold gate in step 4).
    - The iteration count and `max_iterations` from `<slug>.{N}/_progress.json` (default 4; consumer overrides are documented in SKILL.md).
    - The optional `target_length` from the document's matching entry in `<project>/BRIEF.md` (informational only — the orchestrator does not enforce; it surfaces the declared target alongside the latest version's word count when both are available, so the operator can see at a glance whether the thread is tracking its target).
 3. Compute the state-machine position per thread using the table in `SKILL.md`.
@@ -35,14 +35,16 @@ A single command that an operator (or orchestrating agent) runs to see the state
    | `EMPTY` | `memo-draft <thread>` |
    | `DRAFTED` | `memo-review <thread>` |
    | `NO-GO` | `(no action — thread is terminal; run `memo-revise <thread> --override-no-go "<reason>"` to resurrect)` |
-   | `REVIEWED` (advance=false, under iteration cap) | `memo-revise <thread>` |
-   | `REVIEWED` (advance=false, AT iteration cap) | `BLOCKED — human review required` |
-   | `REVIEWED` (advance=true, unresolved pending marker) | `(held — resolve the outstanding dependency named in verdict.md; do NOT run memo-revise to fabricate it)` |
-   | `REVIEWED` (advance=true, no figures yet) | `memo-figures <thread>` (optional) |
+   | `REVIEWED` (total below threshold OR `advance=false`, under iteration cap) | `memo-revise <thread>` |
+   | `REVIEWED` (total below threshold OR `advance=false`, AT iteration cap) | `BLOCKED — human review required` |
+   | `REVIEWED` (`advance=true` AND total at or above the threshold, unresolved pending marker) | `(held — resolve the outstanding dependency named in verdict.md; do NOT run memo-revise to fabricate it)` |
+   | `REVIEWED` (`advance=true` AND total at or above the threshold, no figures yet) | `memo-figures <thread>` (optional) |
    | `READY` | (terminal) |
    | `READY` + figures missing exhibits | `memo-figures <thread>` |
 
-   **Pending-marker terminal gate (issue #841)**: a thread with `advance: true` and zero critical flags still reads as state `REVIEWED`, not `READY`, while `<slug>.{N}.review/verdict.md`'s "Outstanding dependencies" section is non-empty (equivalently, `<slug>.{N}.pending/_review.json` carries an unresolved `pending_dependency` flag). This is a distinct check from the critical-flag check below — a `pending_dependency` flag never appears in `verdict.md`'s `Critical flags` list, so it must be checked separately via the "Outstanding dependencies" section or the `.pending/` sidecar's `pass` field. See `commands/memo-review.md` step 7.
+   **Advance-threshold gate (issue #1752)**: `advance: true` alone does not make a thread ready. Read `Total` from `<slug>.{N}.review/verdict.md` and resolve the threshold exactly as `memo-revise` step 4 does — the cutoff `verdict.md` states, else the review's `_meta.json` `advance_threshold`, else 35. A total below the threshold is treated exactly like `advance=false` whatever the `Decision:` line says, so it takes the `memo-revise` / `BLOCKED` rows; every `advance=true` row additionally needs a total at or above the threshold. This is the rule `anvil/lib/critics.py::_adapt_memo_legacy` applies (it compares the total to the threshold before reading the `Decision:` hint), matching `commands/memo-review.md` step 7 and its step 7b `advance_inconsistent` check.
+
+   **Pending-marker terminal gate (issue #841)**: a thread with `advance: true`, a total at or above the threshold and zero critical flags still reads as state `REVIEWED`, not `READY`, while `<slug>.{N}.review/verdict.md`'s "Outstanding dependencies" section is non-empty (equivalently, `<slug>.{N}.pending/_review.json` carries an unresolved `pending_dependency` flag). This is a distinct check from the critical-flag check below — a `pending_dependency` flag never appears in `verdict.md`'s `Critical flags` list, so it must be checked separately via the "Outstanding dependencies" section or the `.pending/` sidecar's `pass` field. See `commands/memo-review.md` step 7.
 
    **NO-GO state derivation (issue #559)**: when reading `<slug>.{N}.review/verdict.md`, surface state `NO-GO` instead of `REVIEWED` when `anvil/lib/critics.py::parse_memo_verdict_no_go(verdict_md)` returns `True`. NO-GO is the highest-priority state — it takes precedence over `READY` and `REVIEWED` in the state-derivation predicate. A NO-GO thread that subsequently has a `<slug>.{N+1}/` written (operator override path; see SKILL.md §"NO-GO terminal state") transitions to `REVISED` per the standard state-derivation rule — NO-GO is terminal for the iteration that emitted it, not for the thread as a whole.
 

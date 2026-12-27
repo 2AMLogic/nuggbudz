@@ -86,6 +86,18 @@ class TestDetectUnstampedReviews(unittest.TestCase):
 
 
 class TestSkillInference(unittest.TestCase):
+    def test_invalid_yaml_does_not_supply_a_skill(self) -> None:
+        with TemporaryDirectory() as td:
+            project = build_legacy_unstamped(Path(td))
+            (project / "BRIEF.md").write_text(
+                "---\nproject: {oops\ndocuments:\n"
+                "  - slug: memo\n    artifact_type: proposal\n---\n",
+                encoding="utf-8",
+            )
+            (review,) = inventory_tree(project).reviews
+            self.assertEqual(review.inferred_skill, "memo")
+            self.assertEqual(review.skill_source, "body-filename")
+
     def test_memo_review_inferred_via_brief(self) -> None:
         with TemporaryDirectory() as td:
             project = build_legacy_unstamped(Path(td))

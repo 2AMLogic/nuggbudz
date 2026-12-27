@@ -42,12 +42,18 @@ repo.
 `anvil:help` never hardcodes the skill catalog. It reads on-disk state:
 
 1. **`.anvil/install-metadata.json`** (primary) — the install manifest
-   written by `write_manifest()` in `scripts/install-anvil.sh`. Its
-   `installed_skills` array is exactly the post-`--skills=`-filter selection
-   (`SELECTED_SKILLS`), and it carries `anvil_version` and per-skill
-   `skill_versions`. This is the authoritative "what's installed" list.
-   Parsed **defensively** — the manifest is hand-emitted JSON via a bash
-   heredoc, not schema-validated, so a missing or malformed manifest is a
+   written by `write_manifest()` in `scripts/install-anvil.sh`. It names
+   what is on disk in two disjoint lists: `installed_skills` holds the
+   skills whose bodies were copied from source in the post-`--skills=`
+   selection (`SELECTED_SKILLS`), and `skipped_overrides` the
+   consumer-modified ones the installer preserved instead (#152). Both are
+   read (#1666) — an edited skill is still installed and usable — and
+   together they are the authoritative "what's installed" list; a skill
+   from `skipped_overrides` is marked *consumer-modified* in the output, at
+   the `skill_versions` entry its body is frozen at. The manifest also
+   carries `anvil_version` and per-skill `skill_versions`. Parsed
+   **defensively** — the manifest is hand-emitted JSON via a bash heredoc,
+   not schema-validated, so a missing or malformed manifest is a
    **soft-fail**, not a hard error.
 2. **`.claude/skills/anvil-*/`** and **`.agents/skills/anvil-*/`** (fallback)
    — the registration shims. The former is Claude Code's; the latter is
@@ -113,7 +119,10 @@ threads. The deep-dive derives each skill's *real* phase sequence from its
   note when the manifest is unavailable).
 - Installed skills grouped into **Artifact skills** (thread lifecycle) and
   **Utility / bridge tools** (one-shot), each with its one-line
-  `description:` from `SKILL.md` frontmatter.
+  `description:` from `SKILL.md` frontmatter. A skill the installer
+  preserved as consumer-modified (`skipped_overrides`) is listed like any
+  other and marked *consumer-modified*, with the version its body is frozen
+  at and the `--force` that overwrites it.
 - The common artifact-skill lifecycle diagram, with the utility-skill caveat.
 - A **"start here"** pointer using an actually-installed skill's real command
   name — e.g. `/anvil:memo-draft <slug>` when `memo` is installed, or a
@@ -121,10 +130,11 @@ threads. The deep-dive derives each skill's *real* phase sequence from its
 
 ### `anvil:help <skill>` — deep-dive
 
-- An explicit **"not installed"** message when `<skill>` is not in
-  `installed_skills` (the command describes what is *installed*, never what
-  is *available upstream*).
-- The skill's one-line description and group (artifact vs utility).
+- An explicit **"not installed"** message when `<skill>` is in neither
+  manifest list (the command describes what is *installed*, never what is
+  *available upstream*).
+- The skill's one-line description and group (artifact vs utility), and a
+  **consumer-modified** note when it is under `skipped_overrides`.
 - Its full **command list**, derived from `commands/*.md` filenames.
 - Its **rubric summary** (total + advance threshold) when `rubric.md`
   exists; a "no rubric — one-shot tool" note when it does not. A `rubric.md`
@@ -173,7 +183,8 @@ The lib loads under the unique package name `help_skill_lib` via
 Files (per the #58 distinct-filename convention):
 
 - `test_help_manifest.py` — manifest parsing: well-formed, missing,
-  malformed; degraded-mode fallback to the shim glob.
+  malformed; degraded-mode fallback to the shim glob; the
+  `skipped_overrides` list beside `installed_skills` (#1666).
 - `test_help_skills.py` — skill enumeration + artifact-vs-utility grouping;
   command-set derivation from `commands/*.md`.
 - `test_help_rubric.py` — rubric-summary extraction against fixture

@@ -50,12 +50,43 @@ def test_xelatex_missing_hard_errors(tmp_path, monkeypatch):
     assert "xelatex" in result.remediation.lower()
 
 
+def test_staged_chapter_placeholder_text_is_not_scanned(tmp_path, monkeypatch):
+    """Only the master is placeholder-scanned, never its chapters (#1613)."""
+    # Stubbed so the gate runs without xelatex (engine-unavailable path).
+    monkeypatch.setattr(CO, "check_xelatex_available", lambda: True)
+    book = tmp_path / "book"
+    master, staged = _write_smoke_book(book, ["ch1"])
+    staged[0].write_text("\\chapter{ch1}\nDraft body. TODO tighten this paragraph.\n")
+    result = CO.compile_master(master, book / "book.pdf")
+    assert result.attempted is True
+    assert result.gate is not None
+    assert result.gate.placeholders == []
+    assert "placeholders" not in result.gate.failed_gates
+
+
+def test_master_placeholder_text_still_fails_the_gate(tmp_path, monkeypatch):
+    """A placeholder in the consumer's own master document still blocks."""
+    monkeypatch.setattr(CO, "check_xelatex_available", lambda: True)
+    book = tmp_path / "book"
+    master, _ = _write_smoke_book(book, ["ch1"])
+    master.write_text(
+        master.read_text().replace(
+            "\\tableofcontents\n", "\\tableofcontents\nTODO write the preface.\n"
+        )
+    )
+    result = CO.compile_master(master, book / "book.pdf")
+    assert result.gate is not None
+    assert [hit["match"] for hit in result.gate.placeholders] == ["TODO"]
+    assert "placeholders" in result.gate.failed_gates
+    assert result.ok is False
+
+
 @pytest.mark.skipif(not _HAS_XELATEX, reason="xelatex not installed")
 def test_two_pass_compile_produces_pdf(tmp_path):
     book = tmp_path / "book"
-    master, staged = _write_smoke_book(book, ["00-intro", "01-mid"])
+    master, _ = _write_smoke_book(book, ["00-intro", "01-mid"])
     out_pdf = book / "book.pdf"
-    result = CO.compile_master(master, out_pdf, extra_source_paths=staged)
+    result = CO.compile_master(master, out_pdf)
     assert result.attempted is True
     assert result.passes == 2
     assert result.gate is not None
@@ -67,9 +98,9 @@ def test_two_pass_compile_produces_pdf(tmp_path):
 @pytest.mark.skipif(not _HAS_XELATEX, reason="xelatex not installed")
 def test_out_pdf_relocated_when_differs(tmp_path):
     book = tmp_path / "book"
-    master, staged = _write_smoke_book(book, ["only"])
+    master, _ = _write_smoke_book(book, ["only"])
     out_pdf = tmp_path / "dist" / "final.pdf"
-    result = CO.compile_master(master, out_pdf, extra_source_paths=staged)
+    result = CO.compile_master(master, out_pdf)
     assert result.gate.passed
     assert out_pdf.exists()  # relocated out of book/
 

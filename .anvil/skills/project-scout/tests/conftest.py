@@ -23,6 +23,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 
 _HERE = Path(__file__).resolve().parent
 # tests/ → project-scout/ → skills/ → anvil/ → repo root.
@@ -31,3 +33,9 @@ _REPO_ROOT = _HERE.parents[3]
 sys.path.insert(0, str(_HERE))
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+
+@pytest.fixture(autouse=True)
+def _scrub_antigravity_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default existing Claude-syntax command-hint tests to unset env."""
+    monkeypatch.delenv("ANTIGRAVITY_AGENT", raising=False)

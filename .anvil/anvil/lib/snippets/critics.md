@@ -116,6 +116,21 @@ debuggability). The sibling-directory convention permits parallel
 spawn, and the orchestrator MAY parallelize when an operator opts in;
 nothing in the file layout breaks.
 
+### Subagent delegation across harnesses
+
+When spawning independent critics or phase workers:
+
+- **Claude Code**: dispatch the per-(skill, phase) registration via
+  `Agent(subagent_type="anvil-<skill>-<phase>", prompt=...)` (resolved
+  from `.claude/agents/anvil-*.md`).
+- **Antigravity CLI (`agy`)**: delegate via the unified `self` subagent
+  pattern — `invoke_subagent(TypeName="self", Role="<skill>-<phase>",
+  Prompt="Follow .anvil/skills/<skill>/commands/<cmd>.md ...")` — then
+  end the turn (call no more tools) so results arrive via reactive
+  message wakeup without polling. Calling `TypeName="self"` directly on
+  `.anvil/skills/<skill>/commands/<cmd>.md` reuses the canonical command
+  body with zero extra agent-customization token overhead.
+
 ## Adding a new critic
 
 To add a new critic to an existing skill:
@@ -253,7 +268,7 @@ without forcing a `Verdict.BLOCK`.
 
 The family currently has three members:
 
-- **`anvil/lib/render_gate.py`** — page-fit, overfull-box, compile-
+- **`anvil/lib/render_gate/`** — page-fit, overfull-box, compile-
   success, and placeholder-scan gates over a compiled PDF + log
   (`Kind.TOOL_EVIDENCE`; `CriticalFlag` on fail because a missing PDF
   IS a blocker).

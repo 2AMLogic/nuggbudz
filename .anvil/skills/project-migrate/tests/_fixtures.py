@@ -440,6 +440,79 @@ def build_beacon_shaped_deck(
     return project_dir
 
 
+def build_flat_report_thread(
+    root: Path,
+    project_name: str = "acme-q2",
+    *,
+    thread: str = "quarterly-report",
+    with_project_brief: bool = False,
+) -> Path:
+    """Build a flat pre-nesting report thread (issue #1669).
+
+    ``report.md`` is the anvil:report skill's fixed body filename — the
+    name its commands and libs still write today — so it is a RETAINED
+    body (like ``deck.md``), never pre-#295 evidence. The migration is
+    directory nesting only.
+
+    Shape:
+      <project>/
+        <thread>.1/
+          report.md            ← report skill body (retained body filename)
+          _progress.json
+        <thread>.1.review/review.md
+        <thread>.2/report.md
+
+    Migration target: ``<project>/<thread>/<thread>.N/report.md`` — the
+    body keeps its name.
+
+    When ``with_project_brief`` is True, a project-level BRIEF.md with a
+    ``documents:`` list (declaring the thread as ``report``) is also
+    written — this exercises the POST_283 mixed-grammar dispatch (a flat
+    thread in a BRIEF-bearing project).
+    """
+    project_dir = root / project_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    for n in (1, 2):
+        version_dir = project_dir / f"{thread}.{n}"
+        _write(
+            version_dir / "report.md",
+            f"# Quarterly report v{n}\n\nFindings and recommendations.\n",
+        )
+        _write(
+            version_dir / "_progress.json",
+            json.dumps(
+                {
+                    "version": 1,
+                    "thread": thread,
+                    "phases": {"draft": {"state": "done"}},
+                },
+                indent=2,
+            ) + "\n",
+        )
+    _write(
+        project_dir / f"{thread}.1.review" / "review.md",
+        f"# Review of {thread}.1\n\nVerdict: revise.\n",
+    )
+
+    if with_project_brief:
+        _write(
+            project_dir / "BRIEF.md",
+            "---\n"
+            f"project: {project_name}\n"
+            "audience: []\n"
+            "hard_rules: []\n"
+            "documents:\n"
+            f"  - slug: {thread}\n"
+            "    artifact_type: report\n"
+            "---\n"
+            "\n"
+            "# Project BRIEF\n",
+        )
+
+    return project_dir
+
+
 def build_mixed_memo_deck_proposal(
     root: Path,
     project_name: str = "mixed-project",

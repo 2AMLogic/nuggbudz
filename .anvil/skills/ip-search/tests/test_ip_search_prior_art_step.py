@@ -38,10 +38,12 @@ from _ip_search_fixtures import (
     fixed_clock,
     make_thread,
     no_sleep,
+    strict_uspto_opener,
 )
 from _ip_search_skill_lib import orchestrate, prior_art_step
 
 PV_ENV = {"PATENTSVIEW_API_KEY": "test-key"}
+ODP_ENV = {"USPTO_API_KEY": "odp-key"}
 
 OPERATOR_REFERENCE = """---
 title: "Hand-collected desk research"
@@ -360,6 +362,33 @@ def test_enabled_step_populates_prior_art(tmp_path):
     assert result.art_available is True
     assert len(result.machine_fetched) == 2
     assert result.operator_authored == []
+    assert not any("relaxed" in w for w in result.warnings)
+
+
+def test_step_report_names_each_query_that_had_to_be_relaxed(tmp_path):
+    """A relaxed search feeds the critic less closely related art (#1757)."""
+
+    thread = make_thread(tmp_path)
+    _write_config(
+        thread, {prior_art_step.KNOB_KEY: {"auto": True, "corpus": "uspto"}}
+    )
+
+    result = prior_art_step.run_step(
+        thread, runner=_live_runner(env=ODP_ENV, opener=strict_uspto_opener())
+    )
+
+    assert result.state == prior_art_step.STATE_OK
+    assert result.written
+    relaxed = [w for w in result.warnings if " was relaxed " in w]
+    assert [w.split(" was relaxed")[0] for w in relaxed] == [
+        "uspto query 3.1",
+        "uspto query 3.2",
+        "uspto query union",
+    ]
+    assert (
+        "searched: split-path, excitation, network, leg, ratio" in relaxed[0]
+    )
+    assert "relaxed" in result.report
 
 
 def test_dim5_null_path_survives_a_degraded_search(tmp_path):
@@ -448,6 +477,23 @@ def test_force_in_the_knob_is_ignored_with_a_warning(tmp_path):
     cfg = prior_art_step.resolve_config(thread)
     assert cfg.auto is True
     assert any("force is not an accepted option" in w for w in cfg.warnings)
+
+
+def test_force_hints_respect_antigravity_env(tmp_path, monkeypatch):
+    thread = make_thread(tmp_path)
+    _write_config(thread, {prior_art_step.KNOB_KEY: {"auto": True, "force": True}})
+
+    monkeypatch.delenv("ANTIGRAVITY_AGENT", raising=False)
+    cfg_claude = prior_art_step.resolve_config(thread)
+    assert any("/anvil:ip-search <thread> --force" in w for w in cfg_claude.warnings)
+    with pytest.raises(prior_art_step.PriorArtStepError, match="/anvil:ip-search <thread> --force"):
+        prior_art_step.run_step(thread, runner=_live_runner(), runner_kwargs={"force": True})
+
+    monkeypatch.setenv("ANTIGRAVITY_AGENT", "1")
+    cfg_agy = prior_art_step.resolve_config(thread)
+    assert any("/anvil-ip-search <thread> --force" in w for w in cfg_agy.warnings)
+    with pytest.raises(prior_art_step.PriorArtStepError, match="/anvil-ip-search <thread> --force"):
+        prior_art_step.run_step(thread, runner=_live_runner(), runner_kwargs={"force": True})
 
 
 # ---------------------------------------------------------------------------

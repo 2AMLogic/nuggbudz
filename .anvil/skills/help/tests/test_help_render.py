@@ -37,7 +37,8 @@ def test_overview_lifecycle_not_universal(tmp_path):
     assert "no lifecycle" in text.lower() or "one-shot" in text.lower()
 
 
-def test_overview_start_here_uses_real_command(tmp_path):
+def test_overview_start_here_uses_real_command(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTIGRAVITY_AGENT", raising=False)
     build_repo(tmp_path)
     text = introspect.render_help(tmp_path)
     assert "Start here" in text
@@ -54,7 +55,8 @@ def test_overview_start_here_falls_back_to_utility(tmp_path):
     assert "project-scout" in text
 
 
-def test_deepdive_artifact_skill(tmp_path):
+def test_deepdive_artifact_skill(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTIGRAVITY_AGENT", raising=False)
     build_repo(tmp_path)
     text = introspect.render_help(tmp_path, skill="memo")
     assert "memo" in text
@@ -63,6 +65,17 @@ def test_deepdive_artifact_skill(tmp_path):
     assert "44" in text
     assert "≥35" in text
     assert "Thread layout" in text
+
+
+def test_help_render_uses_antigravity_syntax_when_env_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_AGENT", "1")
+    build_repo(tmp_path)
+    overview = introspect.render_help(tmp_path)
+    assert "/anvil-essay draft <slug>" in overview
+    deep_dive = introspect.render_help(tmp_path, skill="memo")
+    assert "`/anvil-memo draft`" in deep_dive
+    assert "`/anvil-memo review`" in deep_dive
+    assert "/anvil:memo" not in deep_dive
 
 
 def test_deepdive_utility_skill_no_rubric(tmp_path):
@@ -87,6 +100,60 @@ def test_deepdive_manifest_ghost_skill(tmp_path):
     write_manifest(tmp_path, installed_skills=["memo", "ghost"])
     text = introspect.render_help(tmp_path, skill="ghost")
     assert "not found on disk" in text.lower()
+
+
+def _frozen_repo(tmp_path) -> None:
+    """`essay` consumer-modified (frozen at 0.8.0), `memo` installed normally."""
+
+    build_repo(tmp_path)
+    write_manifest(
+        tmp_path,
+        installed_skills=["memo"],
+        skipped_overrides=["essay"],
+        skill_versions={"memo": "0.9.0", "essay": "0.8.0"},
+    )
+
+
+def _bullets(text: str, skill: str) -> list[str]:
+    return [line for line in text.splitlines() if line.startswith(f"- **{skill}**")]
+
+
+def test_overview_marks_a_consumer_modified_skill(tmp_path):
+    """Issue #1666: a skill under `skipped_overrides` is installed, so it is
+    listed -- and marked as the consumer's own preserved body."""
+    _frozen_repo(tmp_path)
+    text = introspect.render_help(tmp_path)
+
+    (essay,) = _bullets(text, "essay")
+    assert " _(**consumer-modified:** this body is your edit" in essay
+    assert essay.endswith("overwrites))_")
+    assert "0.8.0" in essay
+    assert "--force" in essay
+    (memo,) = _bullets(text, "memo")
+    assert "consumer-modified" not in memo
+    assert "- **project-scout**" not in text
+
+
+def test_overview_marks_a_consumer_modified_skill_with_no_recorded_version(tmp_path):
+    _frozen_repo(tmp_path)
+    write_manifest(
+        tmp_path, installed_skills=["memo"], skipped_overrides=["essay"]
+    )
+    text = introspect.render_help(tmp_path)
+
+    (essay,) = _bullets(text, "essay")
+    assert "consumer-modified" in essay
+
+
+def test_deepdive_lists_a_consumer_modified_skill(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTIGRAVITY_AGENT", raising=False)
+    _frozen_repo(tmp_path)
+    text = introspect.render_help(tmp_path, skill="essay")
+
+    assert "not installed" not in text.lower()
+    assert "consumer-modified" in text.lower()
+    assert "**Version:** 0.8.0" in text
+    assert "/anvil:essay-draft" in text
 
 
 def test_zero_skills_does_not_crash(tmp_path):

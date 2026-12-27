@@ -123,11 +123,63 @@ positioning critic is supposed to form its own opinion from.
 | Corpus | Endpoint | API key | Notes |
 |---|---|---|---|
 | `patentsview` (primary) | `https://search.patentsview.org/api/v1/patent/` | `PATENTSVIEW_API_KEY` (or `ANVIL_PATENTSVIEW_API_KEY`) | Granted US patents; title/abstract/date/inventors/assignee in one call. Free key on request. |
-| `uspto` (secondary) | `https://api.uspto.gov/api/v1/patent/applications/search` | `USPTO_API_KEY` (or `ANVIL_USPTO_API_KEY`) | USPTO Open Data Portal; covers published applications as well as grants (`kind: publication`). Parsed defensively — the ODP payload shape has moved more than once. |
+| `uspto` (secondary) | `https://api.uspto.gov/api/v1/patent/applications/search` | `USPTO_API_KEY` (or `ANVIL_USPTO_API_KEY`) | USPTO Open Data Portal; covers published applications as well as grants (`kind: publication`). Queried with a structured query that requires every term (see below). Parsed defensively — the ODP payload shape has moved more than once. |
 | Google Patents | — | — | **Manual fallback only.** No public API; scraping is against its terms. `ip-search` emits ready-to-click search URLs instead. |
 
 `--corpus auto` (the default) takes the first corpus with a key configured,
 in the order above.
+
+PatentsView is asked for a title or abstract match on **any** term, newest
+first, and its **Query outcomes** lines say so. Its request is unchanged by
+the work below, and its results have not been measured the way the ODP's were.
+
+### What the USPTO search covers
+
+Measured in issue #1757: the USPTO ODP matches a bare space-joined `q` on
+**any** of its words and returns the newest matches first, so a plain
+feature query came back with the latest filings that contain any one of its
+terms — or with nothing usable at all while the run still reported
+`status: ok`. `ip-search` therefore sends the ODP a **structured query**:
+
+- **Every term is required.** The terms are joined with `AND` and each one
+  is quoted, so operator-like input cannot change the structure of the
+  query. `AND`, `OR` and `NOT` are dropped as stopwords, quotes,
+  parentheses and `:` are dropped by tokenization, and a hyphenated
+  compound such as `and-gate` is quoted as the literal it is.
+  `--query '"pressure sensor" NOT bridge'` searches for `pressure`,
+  `sensor` and `bridge` as three separate required words; the quotes do
+  not make `pressure sensor` a phrase.
+- **Records it cannot cite are dropped.** A record needs a patent or
+  publication number and a title. The newest matches are often unpublished
+  applications with no number; those never become reference files.
+- **It pages past them.** While fewer usable records than the per-query
+  limit are in hand and matches remain, it reads on — up to three pages
+  for each set of terms it tries.
+- **It relaxes only as far as it must.** A term set that still yields
+  nothing usable is replaced by its head of terms, halved each time — ten
+  become five, then three, then two — and never fewer than two. The first
+  set that returns a usable record is the one searched. For a feature query
+  the dropped tail is the lowest-ranked vocabulary; the `union` query's
+  terms are in first-appearance order, so its tail is not necessarily the
+  weakest. A relaxed query finds art that shares fewer of the feature's
+  terms.
+
+The run report's **Query outcomes** section records, per query, whether the
+query was relaxed, which terms were searched and which were omitted, and
+how many records that query matched, returned and dropped. The same counts
+keep an empty search honest: when records matched but none was usable, the
+report gives the numbers and does not say "no results". A USPTO 404
+carrying `No matching records found` is a zero-result query; any other
+HTTP failure, including a 404 without that message, degrades the run as
+before.
+
+**What the ODP indexes is unconfirmed.** On 2026-12-24 a reporter found
+that a plain query and the same query restricted to
+`applicationMetaData.inventionTitle` returned the same counts, which
+suggests the search reaches little beyond titles and other metadata. That
+has not been verified, and whether abstracts or full text are searched is
+unknown. Until it is, treat a miss on the USPTO corpus as weak evidence
+that no prior art exists and check by hand before relying on it.
 
 ## Graceful degradation with no API key
 
@@ -184,19 +236,21 @@ Diacritics fold; collisions take a numeric suffix.
 
 By default a hit whose title and abstract share **no** inventive-feature
 vocabulary is dropped and named in the report (`--min-score 0` keeps
-everything). A corpus indexes full text, so a zero-overlap hit is a weak
-signal, and writing it costs the operator a deletion and costs the
-positioning critic a junk row in its matrix.
+everything). A corpus can return a hit with nothing matching in the title
+or abstract it reports — a USPTO record may have matched on another field —
+so a zero-overlap hit is a weak signal, and writing it costs the operator a
+deletion and costs the positioning critic a junk row in its matrix.
 
 ## Determinism
 
 Query construction and ranking are pure functions of the brief: term
 ranking is label-order-then-frequency-then-alphabetical (a total order),
 and hits sort by `(-score, patent_number)`. Two runs against the same
-corpus response therefore rank and slug identically. The only
-non-deterministic field in an emitted file is the `retrieved:` date, which
-is genuine provenance for a legal artifact — and because a re-run never
-rewrites an existing file, it never churns.
+corpus response therefore rank and slug identically. Whether a USPTO
+query is relaxed depends on what the corpus returned, so the report states
+it per query. The only non-deterministic field in an emitted file is the
+`retrieved:` date, which is genuine provenance for a legal artifact — and
+because a re-run never rewrites an existing file, it never churns.
 
 ## State machine
 

@@ -40,7 +40,8 @@ before anything is written.
   `USPTO_API_KEY` (or `ANVIL_USPTO_API_KEY`).
   **A missing key is NOT an error** — see step 3.
 - A `BRIEF.md` in the thread root with a `§3 — Inventive features`
-  section, *or* an explicit `--query`.
+  section (numbered `3.1`/`3.2` entries, or the `ip-uspto-intake` bullet
+  list under `## 3. Key inventive features`), *or* an explicit `--query`.
 
 ## Procedure
 
@@ -110,10 +111,12 @@ no-art thread (Dim 5 `null`, "no prior art supplied").
 
 ### 4. Report the written references
 
-On `ok`, print `result.report` — it lists the queries issued, a ranked
-reference table (slug, number, date, relevance score, title), what was
-written, and what was skipped as already collected. Then name the next
-command:
+On `ok`, print `result.report` — it lists the queries issued, what the
+corpus came back with per query (**Query outcomes**: whether a USPTO query
+had to be relaxed, the terms actually searched, and matched / returned /
+dropped counts), a ranked reference table (slug, number, date, relevance
+score, title), what was written, and what was skipped as already collected.
+Then name the next command:
 
 ```
 ip-search: acme-widget-prov/prior-art/ → 2 references written, 1 skipped
@@ -121,8 +124,17 @@ next: /anvil:ip-uspto-provisional-prior-art acme-widget-prov
 ```
 
 Surface `result.warnings` verbatim — they carry the real signal (per-query
-corpus failures, zero-result queries, hits dropped below the relevance
-floor).
+corpus failures, searches that matched records but returned nothing usable,
+hits dropped below the relevance floor).
+
+Read **Query outcomes** before calling a search clean. A PatentsView query
+matches **any** of its terms, newest first, so a large `matched` count there
+is not evidence of close or deep coverage. A USPTO query that
+was `relaxed` searched only part of the feature's vocabulary, so its
+references are less closely related than the query list suggests; a query
+that `dropped` every record it returned matched something the corpus could
+not cite. Say both when you report, and do not summarize either as "no
+prior art found".
 
 ### 5. Do NOT hand-edit the emitted files
 

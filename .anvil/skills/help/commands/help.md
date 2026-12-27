@@ -55,9 +55,12 @@ print(text)
 
 `render_help` performs **no writes anywhere**. It reads, in priority order:
 
-1. `.anvil/install-metadata.json` — authoritative `installed_skills`,
-   `anvil_version`, per-skill `skill_versions`. Parsed defensively; a
-   missing/malformed manifest is a soft-fail.
+1. `.anvil/install-metadata.json` — authoritative `installed_skills`
+   and `skipped_overrides` (the consumer-modified skills the installer
+   preserved instead of copying; they are installed too, and are marked
+   consumer-modified in the output, #1666), `anvil_version`, per-skill
+   `skill_versions`. Parsed defensively; a missing/malformed manifest is a
+   soft-fail.
 2. `.claude/skills/anvil-*/` and `.agents/skills/anvil-*/` — fallback skill
    enumeration (degraded mode, noted in output) when the manifest is
    unavailable. The former is Claude Code's shim glob, the latter Codex

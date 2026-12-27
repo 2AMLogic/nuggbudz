@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 
 def _write(path: Path, content: str) -> None:
@@ -309,7 +309,35 @@ def build_project_with_dangling_citation(
     return project
 
 
+def add_colliding_refs(
+    project: Path,
+    *,
+    version_rel: str = "refs/appendix.md",
+    thread_rel: str = "appendix.md",
+) -> Tuple[Path, Path]:
+    """Plant two durable input files that map to ONE export path (#1662).
+
+    On the canonical fixture's ``investment-memo`` thread (resolved by
+    walk-to-highest to ``investment-memo.3``, with a thread-root
+    ``refs/``), writes ``version_rel`` inside the resolved version dir
+    and ``thread_rel`` inside the thread-root ``refs/``. The planner
+    copies the version-dir tree at its own relative path and the thread
+    refs under ``refs/``, so the defaults (``refs/appendix.md`` +
+    ``appendix.md``) both land at ``01-investment-memo/refs/appendix.md``.
+    Returns ``(version_copy, thread_copy)``; the two carry different
+    contents so a test can tell which one reached the package.
+    """
+    version_copy = (
+        project / "investment-memo" / "investment-memo.3" / version_rel
+    )
+    thread_copy = project / "investment-memo" / "refs" / thread_rel
+    _write(version_copy, "# Appendix A (version-specific)\n")
+    _write(thread_copy, "# Appendix A (thread reference)\n")
+    return version_copy, thread_copy
+
+
 __all__ = [
+    "add_colliding_refs",
     "brief_text",
     "build_dangling_symlink_project",
     "build_full_project",

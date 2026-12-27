@@ -78,8 +78,10 @@ Nested under the thread root `<thread>/`, as a sibling of the `<thread>.{N}/` ve
 7. **Score each dimension** (1–9 per rubric):
    - Assign an integer between 0 and the dimension's weight.
    - Write a 1–3 sentence justification citing specific evidence (slide number, excerpt, figure reference, notes file).
+   - **Dimension 8 evidence rule**: cap D8 at 2/3 unless `<thread>.{N}.rehearse/timing.md` exists **or** `<thread>/BRIEF.md` frontmatter carries `aloud_timing_minutes:`. The D8 justification MUST state which evidence it used (`rehearse timing.md`, `BRIEF aloud_timing_minutes`, or `none — capped at 2/3`). Per-slide budgets in the notes are not timing evidence on their own.
    - **Quoted-evidence requirement (issue #464 / #475)**: each dimension's justification MUST embed at least one **verbatim quote from `deck.md`**, wrapped in inline double quotes and followed by a location anchor — `("the quoted span" — §2.1)` — per `anvil/lib/snippets/rubric.md` §"Dimension scoring guidance" rule 1. Use inline `"..."` spans, NOT blockquotes (justifications live in single table cells). A dim scored at **full weight** MAY substitute the by-absence marker `no instance of <X> found` — absence of defects has no quotable span; below ceiling the quote requirement stands. The quote must be byte-verbatim from the body — a paraphrase presented in quote marks is fabricated evidence, the defect class the step 7b self-check exists to catch. **Elision with `...` / `…` is permitted** (issue #478): a quote may skip intervening text with an ellipsis, provided each elided fragment is itself verbatim, ≥ `MIN_QUOTE_CHARS` normalized chars, in document order, and drawn from one nearby passage (within the verifier's `ELISION_WINDOW_CHARS` proximity window) — do NOT stitch fragments from distant sections into one quote. Em/en dashes may be typed as `--` / `---` (the verifier folds dash variants symmetrically).
    - Record per-dimension result in `scoring.md` as a markdown table with columns `# | Dimension | Weight | Score | Justification`.
+   - **Disclosure and genre calibration**: apply `rubric.md` §"On-slide disclosure vs. provenance" — do not recommend an on-slide disclosure label that fails the audience common-sense test, and do not deduct for its absence. Read `talk_genre` from `<thread>/BRIEF.md` frontmatter (`technical-lecture` when absent or unrecognized; `maker-story` per `rubric.md` §"Talk genre calibration") and apply it in judgment prose only; do not recommend replacing documentary photos with schematics or plots unless the genre is `technical-lecture`. Numeric weights are unchanged.
    - **Rhetorical economy (D9)** is the **talk-level** anti-bloat check, distinct from per-slide density (D4). The reviewer asks: could the whole talk land in 30 minutes if the venue offered the option? Are slides 23–28 load-bearing or do they extend a beat that already landed at slide 22? Could the recap slide be cut without losing meaning? D9 is scored from `slides-review`'s source-side judgment only — `slides-vision` does NOT score D9. Apply the plain-language-first distinction between padding and patient teaching per `anvil/lib/snippets/plain_language.md` and `anvil/lib/snippets/rubric.md` §"Dim 9 — teaching-oriented length is not padding" (issue #1042) — a slide (or its notes) that explains a term in ordinary language before naming it is not a deduction target.
 7b. **Validate quoted evidence (deterministic, write-time self-check)** — issue #464 / #475:
    - After the `scoring.md` write lands inside the staging dir, invoke `uv run --project .anvil python -m anvil.lib.evidence_check <thread>.{N}/ --scoring <staging dir>/scoring.md` (or call `anvil.lib.evidence_check::check_version_dir(<thread>.{N}/, scoring=<staging dir>/scoring.md)` directly). The verifier parses the scoring table via `anvil/lib/critics.py::parse_memo_scoring_table`, extracts the quoted spans from each justification, and checks each one against `deck.md` (curly→straight quote folding, dash-variant folding `—`/`–`/`---`/`--`, whitespace collapse, markdown-emphasis stripping; case-sensitive substring match, with `...`/`…`-elided spans matched fragment-by-fragment in document order within the `ELISION_WINDOW_CHARS` proximity window — issue #478). Classification per justification: ≥1 span matching the body → pass; score at full weight + `no instance of <X> found` marker → pass (ceiling-by-absence); spans present but none matching → **major `fabricated_evidence` finding**; no spans at all → minor `missing_evidence` advisory. Anchors are NOT validated (judgment-free scope).
@@ -166,6 +168,15 @@ Nested under the thread root `<thread>/`, as a sibling of the `<thread>.{N}/` ve
     ```
 
     The subsection is **observational** — it does NOT affect the verdict, the critical-flag list, or the `advance` decision. Backwards-compat: a legacy review sibling produced before this contract shipped does NOT need to be re-emitted.
+11e. **Emit operator-rejection subsection in `findings.md` when the reviewed version was reopened by `--reject` (issue #1369)**: read `<thread>.{N}/_progress.json.metadata.revision_mode`. When it equals `"operator_reject"`, the version under review was produced by `slides-revise <thread> --reject "<reason>"` (see `commands/slides-revise.md` §"CLI flags"). Write a `## Operator rejection` subsection into `findings.md`, quoting `metadata.reject_reason` verbatim:
+
+    ```
+    ## Operator rejection
+
+    The prior iteration of this thread was scored `advance: true` with 0 critical flags — READY by the rubric — and an operator then rejected it via `slides-revise --reject`, reopening it for the revision under review here. Operator reason (verbatim): "<metadata.reject_reason>". This note is surfaced for the rubric maintainer — it is **observational prose with no score impact**. Score this version on its own rubric merits.
+    ```
+
+    The subsection is **observational only**: it does NOT affect the verdict, score total, critical-flag list, or `advance` decision. When `revision_mode` is absent or any other value (including `"polish"`), omit the subsection entirely.
 12. **Write `verdict.md`** in the format specified in `rubric.md`:
     - Total: `XX / 44`
     - Decision: `advance: true` or `advance: false`
@@ -174,6 +185,15 @@ Nested under the thread root `<thread>/`, as a sibling of the `<thread>.{N}/` ve
     - Top 3 revision priorities (if `advance: false`)
 13. **Update `_progress.json`** inside the staging dir: `phases.review.state = done`, `phases.review.completed = <ISO>`. This is the LAST file write before the context manager exits — the manifest verification + atomic rename at exit (issue #350) requires `_progress.json` to be present. Then **exit the `staged_sidecar` context block**: the primitive verifies every name in the required-files manifest exists in the staging dir, then atomically renames `.<thread>.{N}.review.tmp/` → `<thread>.{N}.review/`. The final-named dir only ever exists in **complete** form.
 14. **Report**: print the path to the (now-renamed) review dir and a one-line status (e.g., `Reviewed kdd-2026-keynote.1 → kdd-2026-keynote.1.review/ (32/44, advance: false, 1 audit flag, 2 density flags)`).
+
+## Editorial overrides (issue #1373)
+
+When the project `BRIEF.md` declares `documents[].editorial_overrides:` for this thread's slug (see `SKILL.md` § "Editorial overrides"), load them with `anvil.lib.project_brief.load_editorial_overrides_for_slug(<project_dir>, <slug>)` before scoring. An empty list (or no key) means this section does not apply and the output is byte-identical to the no-overrides path.
+
+- **Matching** is exact, via `anvil/skills/slides/lib/editorial_overrides.py::match_override`: a finding matches only when its `evidence_span` is `...:slide=<slide>` AND its `dimension` equals the entry's `dimension` (the rubric dimension number, e.g. `4`). A finding with no slide span or no dimension never matches.
+- **Effect**: a matched finding is NOT deducted from the score and is written with `severity: "nit"` and a rationale prefixed `overridden: <reason> (<date>)`.
+- **Never overrides a critical flag or a `blocker`-severity finding**: those are reported at full strength; add an `override ignored: critical` note to the rationale.
+- **Visibility**: list the applied overrides and any `unmatched (possibly stale)` overrides (slide numbers shift across revisions) in `_summary.md`.
 
 ## Idempotence and resumability
 

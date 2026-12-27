@@ -9,7 +9,10 @@
 
 Three terminal statuses, and only one of them is an error:
 
-- ``ok`` — at least one corpus query ran and the run completed.
+- ``ok`` — at least one corpus query ran and the run completed. The report
+  says per query what the corpus came back with — the terms actually
+  searched, and matched / returned / dropped counts — so an empty search
+  is never mistaken for a clean one (issue #1757).
 - ``degraded`` — no API key configured, the key was rejected, the corpus
   was unreachable, or its response was unparseable. **Nothing is written**;
   the report carries the manual Google-Patents fallback URLs and the
@@ -34,7 +37,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Callable, Dict, List, Mapping, Optional, Sequence
 
 from .brief_features import (
     BriefFeatureError,
@@ -44,6 +47,7 @@ from .brief_features import (
 )
 from .corpus import (
     CORPUS_ORDER,
+    CorpusResult,
     CorpusUnavailable,
     SearchHit,
     available_corpora,
@@ -88,6 +92,8 @@ class SearchRun:
     skipped: List[Path] = field(default_factory=list)
     manual_urls: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    #: Per answered query, by identifier: what the corpus came back with.
+    outcomes: Dict[str, CorpusResult] = field(default_factory=dict)
     report: str = ""
 
     @property
@@ -257,6 +263,102 @@ def _today(clock: Callable[[], float]) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(clock()))
 
 
+def _empty_search_warning(
+    corpus: str, outcomes: Mapping[str, CorpusResult]
+) -> str:
+    """Why a search wrote nothing, in the corpus's own numbers.
+
+    "No results" is only true when nothing matched. When records came back
+    and every one was dropped, the warning says how many each query
+    matched, returned and dropped instead (issue #1757).
+    """
+
+    came_back = [
+        (ident, outcome)
+        for ident, outcome in outcomes.items()
+        if outcome.returned or outcome.matched
+    ]
+    if not came_back:
+        return (
+            f"{corpus} returned no results for any of the {len(outcomes)} "
+            f"queries — try broader --query terms, or widen the brief's "
+            f"inventive-feature vocabulary."
+        )
+    counts = "; ".join(
+        f"`{ident}` {_counts(outcome)}"
+        for ident, outcome in came_back
+    )
+    return (
+        f"{corpus} returned no usable records for any of the "
+        f"{len(outcomes)} queries: every record that came back had no "
+        f"patent or publication number, or no title, and was dropped "
+        f"({counts}). Try a broader --query, or search Google Patents by "
+        f"hand, before treating this as a clean search."
+    )
+
+
+def _counts(outcome: CorpusResult) -> str:
+    """The matched / returned / dropped counts, as every report words them."""
+
+    matched = (
+        "not reported" if outcome.matched is None else str(outcome.matched)
+    )
+    return (
+        f"matched {matched}, returned {outcome.returned}, "
+        f"dropped {outcome.dropped}"
+    )
+
+
+def _outcome_line(query: SearchQuery, outcome: CorpusResult) -> str:
+    """One query's line in the report: the terms searched and the counts."""
+
+    counts = _counts(outcome)
+    if outcome.pages > 1:
+        counts += f" ({outcome.pages} pages)"
+    if not outcome.all_terms_required:
+        # Only PatentsView searches this way: see _patentsview_request.
+        return (
+            f"- `{query.ident}`: any of {len(query.terms)} terms"
+            f" (title or abstract), newest first — {counts}"
+        )
+    if not outcome.relaxations:
+        return (
+            f"- `{query.ident}`: all {len(query.terms)} terms required"
+            f" — {counts}"
+        )
+    omitted = [term for term in query.terms if term not in outcome.terms]
+    return (
+        f"- `{query.ident}`: relaxed {outcome.relaxations}× to "
+        f"{len(outcome.terms)} of {len(query.terms)} terms — "
+        f"searched: {', '.join(outcome.terms)}; "
+        f"omitted: {', '.join(omitted)} — {counts}"
+    )
+
+
+def relaxation_warnings(run: SearchRun) -> List[str]:
+    """A note per query that had to be relaxed, for a report with no outcomes.
+
+    The run report carries this in its outcomes section. The prior-art
+    step's report shows only warnings, and an operator reading it should
+    know that some of the art came from a looser query than the brief's.
+    """
+
+    notes: List[str] = []
+    for query in run.queries:
+        outcome = run.outcomes.get(query.ident)
+        if outcome is None or not outcome.relaxations:
+            continue
+        omitted = [term for term in query.terms if term not in outcome.terms]
+        notes.append(
+            f"{run.corpus} query {query.ident} was relaxed "
+            f"{outcome.relaxations}× to {len(outcome.terms)} of "
+            f"{len(query.terms)} terms — searched: "
+            f"{', '.join(outcome.terms)}; omitted: {', '.join(omitted)}. "
+            f"Its hits share fewer of the feature's terms."
+        )
+    return notes
+
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -278,6 +380,17 @@ def _render_report(run: SearchRun, out_dir: Optional[Path]) -> str:
         lines.append("")
         for q in run.queries:
             lines.append(f"- {q.describe()}")
+        lines.append("")
+
+    if run.outcomes:
+        lines.append("## Query outcomes")
+        lines.append("")
+        lines.append(f"What {run.corpus} came back with, per query:")
+        lines.append("")
+        for q in run.queries:
+            outcome = run.outcomes.get(q.ident)
+            if outcome is not None:
+                lines.append(_outcome_line(q, outcome))
         lines.append("")
 
     if run.references:
@@ -431,7 +544,7 @@ def run(
 
     # --- query the corpus
     try:
-        hits, query_map, per_query_warnings = search_all(
+        hits, query_map, per_query_warnings, outcomes = search_all(
             selected,
             queries,
             api_key,
@@ -446,14 +559,11 @@ def run(
         state.report = _render_report(state, out_dir)
         return state
 
+    state.outcomes = outcomes
     state.warnings.extend(per_query_warnings)
 
     if not hits:
-        state.warnings.append(
-            f"{selected} returned no results for any of the "
-            f"{len(queries)} queries — try broader --query terms, or widen "
-            f"the brief's inventive-feature vocabulary."
-        )
+        state.warnings.append(_empty_search_warning(selected, outcomes))
         state.report = _render_report(state, out_dir)
         return state
 
@@ -499,5 +609,6 @@ __all__ = [
     "DEFAULT_MIN_SCORE",
     "DEFAULT_PER_QUERY_LIMIT",
     "SearchRun",
+    "relaxation_warnings",
     "run",
 ]

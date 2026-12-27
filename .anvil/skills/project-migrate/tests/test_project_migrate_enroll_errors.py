@@ -171,14 +171,19 @@ class TestProjectResolution:
             )
 
     def test_unmigrated_thread_dirs_without_brief_refused(
-        self, tmp_path
+        self, tmp_path, monkeypatch
     ):
         topical_dir = build_loose_file_no_project(tmp_path)
         # A thread-shaped dir with no BRIEF anywhere: synthesis would
         # produce a BRIEF that fails validate_dirs. Refuse with the
         # project-migrate suggestion.
         (topical_dir / "old-thread" / "old-thread.1").mkdir(parents=True)
-        with pytest.raises(EnrollError, match="project-migrate"):
+        monkeypatch.delenv("ANTIGRAVITY_AGENT", raising=False)
+        with pytest.raises(EnrollError, match="/anvil:project-migrate"):
+            build_enroll_plan([topical_dir / "2026-05-19-topic-a.md"])
+
+        monkeypatch.setenv("ANTIGRAVITY_AGENT", "1")
+        with pytest.raises(EnrollError, match="/anvil-project-migrate"):
             build_enroll_plan([topical_dir / "2026-05-19-topic-a.md"])
 
 

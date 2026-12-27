@@ -70,6 +70,31 @@ class TestVerifyAfterApply(unittest.TestCase):
             verify_result = verify_migration(project)
             self.assertTrue(verify_result.ok)
 
+    def test_invalid_yaml_fails_verification_with_matching_thread(self) -> None:
+        with TemporaryDirectory() as td:
+            project = build_fully_migrated(Path(td), slugs=["alpha"])
+            (project / "BRIEF.md").write_text(
+                "---\nproject: {oops\ndocuments:\n  - slug: alpha\n---\n",
+                encoding="utf-8",
+            )
+            result = verify_migration(project)
+            self.assertIn("- BRIEF parses: FAIL", result.to_report())
+            self.assertFalse(result.ok)
+
+    def test_invalid_date_fails_verification_with_matching_thread(self) -> None:
+        # An unquoted date that is not a calendar day is the only defect.
+        with TemporaryDirectory() as td:
+            project = build_fully_migrated(Path(td), slugs=["alpha"])
+            brief = project / "BRIEF.md"
+            text = brief.read_text(encoding="utf-8")
+            brief.write_text(
+                text.replace("---\n", "---\ndate: 2026-02-30\n", 1),
+                encoding="utf-8",
+            )
+            result = verify_migration(project)
+            self.assertIn("- BRIEF parses: FAIL", result.to_report())
+            self.assertFalse(result.ok)
+
     def test_foundry_apply_then_verify_ok(self) -> None:
         with TemporaryDirectory() as td:
             project = build_foundry_shaped(Path(td))

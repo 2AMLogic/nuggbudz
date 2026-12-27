@@ -6,6 +6,7 @@ import shutil
 
 import pytest
 from _book_fixtures import default_documents, make_thread, write_brief
+from _project_book_skill_lib import compile_mod as CO
 from _project_book_skill_lib import config as C
 from _project_book_skill_lib import orchestrate as O
 
@@ -86,6 +87,53 @@ def test_build_does_not_block_on_missing_thread(tmp_path):
     assert not result.stage_result.refused
 
 
+def test_build_does_not_block_on_placeholder_text_in_chapter(
+    tmp_path, monkeypatch
+):
+    """A draft chapter's leftover ``TODO`` never fails the book build (#1613).
+
+    Placeholder text in a chapter is a finding for that thread's own
+    review; the assembly step scans only the consumer's master document.
+    """
+    # Let the gate run where xelatex is absent: ``compile_and_gate`` then
+    # takes its engine-unavailable path, which still runs the placeholder
+    # scan. Where xelatex is installed the real two-pass compile runs.
+    monkeypatch.setattr(CO, "check_xelatex_available", lambda: True)
+    slugs = ["draft"]
+    write_brief(
+        tmp_path,
+        project="p",
+        documents=default_documents(slugs),
+        build={
+            "order": slugs,
+            "master_doc": "book/book.tex",
+            "chapters_dir": "book/chapters",
+            "out_pdf": "book/book.pdf",
+        },
+    )
+    make_thread(
+        tmp_path,
+        "draft",
+        version=1,
+        chapter=True,
+        chapter_body="\\chapter{Draft}\nDraft body. TODO tighten this paragraph.\n",
+    )
+    book = tmp_path / "book"
+    book.mkdir()
+    (book / "book.tex").write_text(_smoke_master(slugs))
+
+    result = O.run(tmp_path, dry_run=False)
+
+    # The placeholder text really did reach the staged chapter.
+    assert "TODO" in (book / "chapters" / "draft.tex").read_text()
+    gate = result.compile_result.gate
+    assert gate is not None
+    assert gate.placeholders == []
+    assert "placeholders" not in gate.failed_gates
+    assert result.success is True
+    assert "**Compile**: PASS" in (tmp_path / C.REPORT_FILENAME).read_text()
+
+
 def test_order_slug_not_in_documents_hard_errors(tmp_path):
     write_brief(
         tmp_path,
@@ -128,7 +176,7 @@ def test_end_to_end_smoke_compiles(tmp_path):
         version=2,
         chapter=True,
         chapter_body="\\chapter{Intro}\nReal intro.\n",
-        phases=["draft", "review", "revise"],
+        phases=["revise"],
         review_score=41,
         audit="clean",
     )
@@ -138,7 +186,7 @@ def test_end_to_end_smoke_compiles(tmp_path):
         version=1,
         chapter=True,
         chapter_body="\\chapter{Mid}\nReal mid.\n",
-        phases=["draft", "review"],
+        phases=["draft"],
         review_score=30,
     )
     make_thread(tmp_path, "appendix", version=None)  # EMPTY → placeholder

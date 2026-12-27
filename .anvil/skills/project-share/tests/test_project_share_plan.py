@@ -2,7 +2,8 @@
 
 Ordering semantics (`export.order` as authoritative include-list +
 ordering; unknown slug = hard error), strip filtering, include toggles,
-and the out-name collision guard.
+the out-name collision guard, and the export-target collision guard
+(two distinct sources mapped to one export path, issue #1662).
 """
 
 from __future__ import annotations
@@ -17,7 +18,10 @@ sys.path.insert(0, str(_HERE))
 
 from _project_share_skill_lib import config as config_mod  # noqa: E402
 from _project_share_skill_lib import plan as plan_mod  # noqa: E402
-from _share_fixtures import build_full_project  # noqa: E402
+from _share_fixtures import (  # noqa: E402
+    add_colliding_refs,
+    build_full_project,
+)
 
 from anvil.lib.project_brief import load_project_brief_strict  # noqa: E402
 
@@ -192,7 +196,122 @@ class TestGuards(unittest.TestCase):
             self.assertEqual(len(ok_docs), 2)
 
 
+class TestTargetCollisions(unittest.TestCase):
+    """Issue #1662: a version-dir file and a thread-root ``refs/`` file
+    mapped to the same export path used to overwrite one another with
+    every verify check green. It is now a plan-time hard error."""
+
+    def test_version_dir_refs_and_thread_refs_same_name_is_hard_error(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            add_colliding_refs(project)
+            with self.assertRaises(ValueError) as ctx:
+                _plan_for(project)
+            message = str(ctx.exception)
+            self.assertIn("01-investment-memo/refs/appendix.md", message)
+            self.assertIn("investment-memo.3/refs/appendix.md", message)
+            self.assertIn("investment-memo/refs/appendix.md", message)
+
+    def test_nested_colliding_path_is_hard_error(self) -> None:
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            add_colliding_refs(
+                project,
+                version_rel="refs/data/table.csv",
+                thread_rel="data/table.csv",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                _plan_for(project)
+            message = str(ctx.exception)
+            self.assertIn("01-investment-memo/refs/data/table.csv", message)
+            self.assertIn("investment-memo.3/refs/data/table.csv", message)
+            self.assertIn("investment-memo/refs/data/table.csv", message)
+
+    def test_same_ref_name_in_different_docs_is_not_a_collision(self) -> None:
+        """The check keys on the full export path, not the basename:
+        each doc folder gets its own ``refs/`` copy."""
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            deck_refs = project / "series-a-deck" / "refs"
+            deck_refs.mkdir()
+            (deck_refs / "notes.md").write_text(
+                "# Deck ref notes\n", encoding="utf-8"
+            )
+            rels = _target_rels(_plan_for(project))
+            self.assertIn("00-series-a-deck/refs/notes.md", rels)
+            self.assertIn("01-investment-memo/refs/notes.md", rels)
+
+    def test_include_refs_false_leaves_only_the_version_dir_copy(self) -> None:
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            add_colliding_refs(project)
+            share_plan = _plan_for(project, include_refs=False)
+            hits = [
+                fp
+                for fp in share_plan.all_file_plans
+                if str(fp.target_rel) == "01-investment-memo/refs/appendix.md"
+            ]
+            self.assertEqual(len(hits), 1)
+            self.assertIn("investment-memo.3", str(hits[0].source))
+
+
 class TestCover(unittest.TestCase):
+    def test_cover_link_and_target_must_both_survive_rebuild(self) -> None:
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            out = project / "SHARE"
+            out.mkdir()
+            for source, link in (
+                (out / "note.md", project / "link-to-export.md"),
+                (project / "note.md", out / "link-to-project.md"),
+            ):
+                with self.subTest(link=link):
+                    source.write_text("Recipient note\n", encoding="utf-8")
+                    link.symlink_to(source)
+                    with self.assertRaisesRegex(ValueError, r"export\.cover"):
+                        _plan_for(project, cover=str(link.relative_to(project)))
+
+    def test_cover_directory_case_follows_the_filesystem(self) -> None:
+        import pytest
+
+        Patcher = pytest.importorskip("pyfakefs.fake_filesystem_unittest").Patcher
+
+        for case_sensitive in (False, True):
+            with self.subTest(case_sensitive=case_sensitive), Patcher() as patcher:
+                patcher.fs.is_case_sensitive = case_sensitive
+                project = build_full_project(Path("/projects"))
+                out = project / "SHARE"
+                out.mkdir()
+                source_dir = project / "share"
+                source_dir.mkdir(exist_ok=True)
+                source = source_dir / "note.md"
+                source.write_text("Recipient note", encoding="utf-8")
+                self.assertEqual(out.samefile(source_dir), not case_sensitive)
+
+                if case_sensitive:
+                    share_plan = _plan_for(project, cover="share/note.md")
+                    self.assertEqual(share_plan.cover_file.source, source)
+                else:
+                    with self.assertRaisesRegex(ValueError, r"export\.cover"):
+                        _plan_for(project, cover="share/note.md")
+
+    def test_cover_link_target_traverses_another_link_in_export(self) -> None:
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            (project / "recipient.md").write_text("Recipient note", encoding="utf-8")
+            out = project / "SHARE"
+            out.mkdir()
+            (out / "note.md").symlink_to("../recipient.md")
+            (project / "covers").symlink_to("SHARE", target_is_directory=True)
+            (project / "preferred.md").symlink_to("covers/note.md")
+
+            for cover in ("covers/note.md", "preferred.md"):
+                with self.subTest(cover=cover):
+                    with self.assertRaisesRegex(ValueError, r"export\.cover"):
+                        _plan_for(project, cover=cover)
+
     def test_no_cover_configured_yields_no_cover_file(self) -> None:
         with TemporaryDirectory() as td:
             project = build_full_project(Path(td))

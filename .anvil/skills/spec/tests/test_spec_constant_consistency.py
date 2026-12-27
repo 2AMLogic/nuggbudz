@@ -195,6 +195,19 @@ class TestMalformedDeclaration(unittest.TestCase):
         self.assertFalse(result.passed)
         self.assertEqual(result.violations[0].kind, "malformed-declaration")
 
+    def test_empty_marker_does_not_consume_next_line(self):
+        result = check_constant_consistency(
+            "% anvil-const:\n"
+            "% anvil-const: name=rate value=5\n"
+        )
+        self.assertEqual(
+            [(d.name, d.value, d.line_no) for d in result.declarations],
+            [("rate", "5", 2)],
+        )
+        self.assertEqual(
+            [v.kind for v in result.violations], ["malformed-declaration"]
+        )
+
 
 class TestUnitMismatch(unittest.TestCase):
     def test_same_value_different_unit_is_unit_mismatch(self):
@@ -257,6 +270,212 @@ class TestNewcommandDuplicateConflict(unittest.TestCase):
         result = check_constant_consistency(src)
         self.assertFalse(result.passed)
         self.assertEqual(result.violations[0].kind, "value-mismatch")
+
+
+class TestCommentedOutDeclarations(unittest.TestCase):
+    """Commented-out markers and macros are commentary, not declarations."""
+
+    def test_commented_out_newcommand_ignored(self):
+        src = (
+            "% \\newcommand{\\RingSize}{11}\n"
+            "\\newcommand{\\RingSize}{20}\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertTrue(result.found)
+        self.assertTrue(result.passed)
+        self.assertEqual([d.value for d in result.declarations], ["20"])
+
+    def test_commented_out_marker_ignored(self):
+        src = (
+            "% % anvil-const: name=ring_size value=11 unit=members\n"
+            "Ring size & 20 members \\\\ "
+            "% anvil-const: name=ring_size value=20 unit=members\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertTrue(result.found)
+        self.assertTrue(result.passed)
+        self.assertEqual([d.value for d in result.declarations], ["20"])
+
+    def test_marker_quoted_inside_a_comment_is_not_malformed(self):
+        src = (
+            '% annotate with a "% anvil-const:" marker\n'
+            "% anvil-const: name=x value=1\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertTrue(result.passed)
+        self.assertEqual([d.name for d in result.declarations], ["x"])
+
+    def test_marker_after_earlier_comment_on_same_line_ignored(self):
+        src = (
+            "% was 1: % anvil-const: name=x value=1\n"
+            "% anvil-const: name=x value=2\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertTrue(result.passed)
+        self.assertEqual([d.value for d in result.declarations], ["2"])
+
+    def test_quoted_marker_does_not_hide_next_line(self):
+        src = (
+            "% Syntax example: % anvil-const:\n"
+            "% anvil-const: name=rate value=5\n"
+            "% anvil-const: name=rate value=6\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertEqual(
+            [(d.name, d.value, d.line_no) for d in result.declarations],
+            [("rate", "5", 2), ("rate", "6", 3)],
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual([v.kind for v in result.violations], ["value-mismatch"])
+
+    def test_printed_marker_does_not_hide_inline_marker(self):
+        src = (
+            "Syntax example: \\% anvil-const: % anvil-const: name=rate value=5\n"
+            "% anvil-const: name=rate value=6\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertEqual(
+            [(d.name, d.value, d.line_no) for d in result.declarations],
+            [("rate", "5", 1), ("rate", "6", 2)],
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual([v.kind for v in result.violations], ["value-mismatch"])
+
+    def test_later_marker_on_same_line_does_not_overwrite_live_value(self):
+        for gap in (
+            "   ",
+            "",
+            " " + "\\" * 2,
+            " " + "\\" * 4,
+            "   previous example: \\",
+            "\\",
+        ):
+            with self.subTest(gap=gap):
+                src = (
+                    "% anvil-const: name=rate value=5" + gap
+                    + "% anvil-const: name=rate value=6\n"
+                    "% anvil-const: name=rate value=6\n"
+                )
+                result = check_constant_consistency(src)
+                self.assertEqual(
+                    [(d.name, d.value, d.line_no) for d in result.declarations],
+                    [("rate", "5", 1), ("rate", "6", 2)],
+                )
+                self.assertFalse(result.passed)
+                self.assertEqual(
+                    [v.kind for v in result.violations], ["value-mismatch"]
+                )
+
+    def test_trailing_comment_after_marker_adds_no_attributes(self):
+        src = "% anvil-const: name=rate value=5 % was value=6 unit=ms\n"
+        result = check_constant_consistency(src)
+        self.assertEqual(
+            [(d.value, d.unit) for d in result.declarations], [("5", None)]
+        )
+
+    def test_percent_inside_an_attribute_value_is_kept(self):
+        src = "% anvil-const: name=fee value=5\\% unit=%\n"
+        result = check_constant_consistency(src)
+        self.assertEqual(
+            [(d.value, d.unit) for d in result.declarations], [("5\\%", "%")]
+        )
+
+    def test_escaped_percent_before_inline_marker_still_counts(self):
+        src = "Fee & 5\\% & rate \\\\ % anvil-const: name=fee value=5 unit=percent\n"
+        result = check_constant_consistency(src)
+        self.assertTrue(result.found)
+        self.assertTrue(result.passed)
+        self.assertEqual(
+            [(d.name, d.value, d.unit) for d in result.declarations],
+            [("fee", "5", "percent")],
+        )
+
+    def test_multiline_newcommand_across_a_line_comment_still_counts(self):
+        src = (
+            "\\newcommand{\\blockfloor}% body on its own line\n"
+            "  {3\\,s}\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertTrue(result.found)
+        self.assertTrue(result.passed)
+        self.assertEqual([d.value for d in result.declarations], ["3\\,s"])
+
+    def test_only_commented_out_declarations_is_inactive(self):
+        src = (
+            "% \\newcommand{\\RingSize}{11}\n"
+            "% % anvil-const: name=ring_size value=11 unit=members\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertFalse(result.found)
+        self.assertTrue(result.passed)
+        self.assertEqual(result.declarations, [])
+
+    def test_commented_out_text_does_not_mask_a_live_mismatch(self):
+        src = (
+            "% \\newcommand{\\RingSize}{7}\n"
+            "\\newcommand{\\RingSize}{11}\n"
+            "\\newcommand{\\RingSize}{20}\n"
+        )
+        result = check_constant_consistency(src)
+        self.assertFalse(result.passed)
+        self.assertEqual([v.kind for v in result.violations], ["value-mismatch"])
+        self.assertNotIn("7", result.violations[0].message)
+
+
+_TEMPLATE = (
+    _REPO_ROOT / "anvil" / "skills" / "spec" / "templates" / "spec.template.tex"
+)
+_PLACEHOLDER_ROW = (
+    "[CONST\\_A] & [value] & [what it governs] \\\\ "
+    "% anvil-const: name=[CONST_A] value=[value] unit=[unit]"
+)
+_EXAMPLE_BODY = (
+    _REPO_ROOT
+    / "anvil"
+    / "skills"
+    / "spec"
+    / "examples"
+    / "botho-bridge-spec"
+    / "botho-bridge-spec"
+    / "botho-bridge-spec.2"
+    / "botho-bridge-spec.tex"
+)
+
+
+class TestShippedLatexPassesGate(unittest.TestCase):
+    """The scaffold ``spec-draft`` copies and the vendored example must pass
+    the gate that reads them."""
+
+    def test_template_as_shiped(self):
+        text = _TEMPLATE.read_text()
+        result = check_constant_consistency(text)
+        self.assertTrue(result.found)
+        self.assertTrue(result.passed, [v.message for v in result.violations])
+        self.assertEqual(
+            [(d.name, d.line_no) for d in result.declarations],
+            [("[CONST_A]", text.split("\n").index(_PLACEHOLDER_ROW) + 1)],
+        )
+
+    def test_template_with_placeholder_row_filled_in(self):
+        filled = _TEMPLATE.read_text().replace(
+            _PLACEHOLDER_ROW,
+            "Block time floor & 5\\,s & minimum \\\\ "
+            "% anvil-const: name=block_time_floor value=5 unit=s",
+        )
+        self.assertNotEqual(filled, _TEMPLATE.read_text())
+        result = check_constant_consistency(filled)
+        self.assertTrue(result.passed, [v.message for v in result.violations])
+        self.assertEqual(
+            [d.name for d in result.declarations], ["block_time_floor"]
+        )
+
+    def test_vendored_example_unchanged(self):
+        result = check_constant_consistency_multi(
+            {"botho-bridge-spec.tex": _EXAMPLE_BODY.read_text()}
+        )
+        self.assertTrue(result.found)
+        self.assertTrue(result.passed, [v.message for v in result.violations])
+        self.assertEqual(len(result.declarations), 7)
 
 
 class TestNormalizeValue(unittest.TestCase):

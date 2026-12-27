@@ -22,6 +22,9 @@ Covered:
 - `main()` `--zip`: the datestamped zip is produced.
 - `main()` unresolved-doc path: exit 1 (the rest still exports).
 - `main()` bad project dir: exit 1 with a diagnostic on stderr.
+- `main()` colliding export targets (issue #1662): exit 1 in both
+  `--dry-run` and apply mode, naming both sources and the shared
+  destination on stderr; nothing written.
 - End-to-end subprocess run from the source tree.
 - Doc contract: `commands/project-share.md` shows the runnable
   `cli.py` invocation.
@@ -50,6 +53,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
 from _share_fixtures import (  # noqa: E402
+    add_colliding_refs,
     build_full_project,
     build_project_with_unstarted_slug,
 )
@@ -162,6 +166,33 @@ class TestCliApply(unittest.TestCase):
 
 
 class TestCliErrors(unittest.TestCase):
+    def test_cover_in_output_preserves_previous_export(self) -> None:
+        from anvil.lib.testing import tree_hash
+
+        for out in ("SHARE", "recipient-package"):
+            for flags in (["--dry-run"], []):
+                with self.subTest(out=out, flags=flags), TemporaryDirectory() as td:
+                    cover = f"{out}/README.md"
+                    block = f"export:\n  cover: {cover}\n"
+                    if out != "SHARE":
+                        block += f"  out: {out}\n"
+                    project = build_full_project(Path(td), export_block=block)
+                    previous = project / out
+                    previous.mkdir()
+                    (previous / "EXPORT.md").write_bytes(b"previous marker\n")
+                    (previous / "old.pdf").write_bytes(b"previous document\n")
+                    (project / cover).write_bytes(b"recipient note\n")
+                    before = tree_hash(previous)
+
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc = cli.main([str(project), *flags])
+
+                    self.assertEqual(tree_hash(previous), before)
+                    self.assertEqual(rc, 1)
+                    self.assertIn(cover, err.getvalue())
+                    self.assertIn("BRIEF.md", err.getvalue())
+
     def test_missing_project_dir_exits_one_with_stderr(self) -> None:
         with TemporaryDirectory() as td:
             missing = Path(td) / "does-not-exist"
@@ -170,6 +201,31 @@ class TestCliErrors(unittest.TestCase):
                 rc = cli.main([str(missing)])
             self.assertEqual(rc, 1)
             self.assertIn("project-share cli:", err.getvalue())
+
+    def test_colliding_export_targets_exit_one_naming_both_sources(
+        self,
+    ) -> None:
+        """Issue #1662: dry-run and apply both report the conflicting
+        paths, and apply never touches the out dir."""
+        with TemporaryDirectory() as td:
+            project = build_full_project(Path(td))
+            add_colliding_refs(project)
+            for argv in ([str(project), "--dry-run"], [str(project)]):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 1)
+                self.assertIn("project-share cli:", err.getvalue())
+                self.assertIn(
+                    "01-investment-memo/refs/appendix.md", err.getvalue()
+                )
+                self.assertIn(
+                    "investment-memo.3/refs/appendix.md", err.getvalue()
+                )
+                self.assertIn(
+                    "investment-memo/refs/appendix.md", err.getvalue()
+                )
+            self.assertFalse((project / "SHARE").exists())
 
 
 class TestCliSubprocess(unittest.TestCase):

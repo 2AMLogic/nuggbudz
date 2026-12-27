@@ -75,9 +75,15 @@ def write_manifest(
     installed_skills: list[str],
     anvil_version: str = "0.9.0",
     skill_versions: dict[str, str] | None = None,
+    skipped_overrides: list[str] | None = None,
     raw: str | None = None,
 ) -> None:
-    """Write ``.anvil/install-metadata.json``. ``raw`` overrides the JSON."""
+    """Write ``.anvil/install-metadata.json``. ``raw`` overrides the JSON.
+
+    ``skipped_overrides`` is written only when given, so a test can build
+    either a manifest with the two disjoint lists the installer writes
+    (issue #152) or a pre-#152 one without it.
+    """
     manifest_dir = repo_root / ".anvil"
     manifest_dir.mkdir(parents=True, exist_ok=True)
     path = manifest_dir / "install-metadata.json"
@@ -90,6 +96,8 @@ def write_manifest(
         "installed_skills": installed_skills,
         "skill_versions": skill_versions or {},
     }
+    if skipped_overrides is not None:
+        data["skipped_overrides"] = skipped_overrides
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 

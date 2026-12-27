@@ -101,15 +101,19 @@ shape (`memo.md` → `<slug>.md`). Deck/slides (`deck.md`) and proposal
 slug-echo rename is scoped out for those skills because the filenames
 are consumed by external tooling (marp CLI, xelatex,
 `anvil-proposal.cls`); see the per-skill SKILL.md body-filename notes
-(issue #382). The migration for those skills is directory nesting plus
-`.anvil.json` → BRIEF merge only.
+(issue #382). Report (`report.md`) is retained too (issue #1669): the
+`anvil:report` commands and critics find the body by that name, so a
+rename to `<slug>.md` would leave them scanning nothing. The migration
+for those skills is directory nesting plus `.anvil.json` → BRIEF merge
+only.
 
 **Artifact types.** The registered artifact-type enum
-(`anvil/lib/project_brief.py::ArtifactType`) carries skill-identity
+(`anvil/lib/project_brief/types.py::ArtifactType`) carries skill-identity
 values `deck`, `slides`, `proposal` (issue #386), and `paper` (registered as `pub`, issue
 #408) alongside the memo subtypes. The migration infers the type from
 the retained body filename and writes it into the BRIEF `documents:`
-entry: `deck.md` → `deck`, `proposal.tex` → `proposal`. Threads with
+entry: `deck.md` → `deck`, `proposal.tex` → `proposal`, `report.md` →
+`report` (issue #1669). Threads with
 no retained body (memo-shaped `.md` bodies) default to
 `artifact_type: investment-memo`.
 The plan surfaces an inference note on every retained-body thread —
@@ -256,7 +260,10 @@ is the conversion path:
   inferred `report` with a TODO marker (`report` is a registered
   skill-identity artifact type as of #432, the #408 `pub`/`paper` precedent).
 - Post-adopt names pass project-scout's foreign-grammar guard clean;
-  re-running on an adopted tree is a no-op.
+  re-running `--adopt-vn` on an adopted tree is a no-op. An adopted report
+  project with `report.md` bodies and no other legacy content classifies
+  `fully_migrated` (#1669). `project-scout` buckets it `ALREADY_MIGRATED`
+  and a default `project-migrate` run leaves it unchanged.
 
 ## Letter-family adoption (`--adopt-family`, issue #440 — Phase 2 of #432)
 

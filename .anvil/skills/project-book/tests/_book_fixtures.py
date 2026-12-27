@@ -2,8 +2,16 @@
 
 Constructs project trees in tmp dirs: a ``BRIEF.md`` (with an optional
 ``build:`` block), per-thread version dirs carrying a chapter file +
-``_progress.json``, and optional ``.review`` / ``.audit`` critic siblings
-with a minimal canonical ``_review.json`` + version-stamped ``_meta.json``.
+``_progress.json``, and optional ``.review`` / ``.audit`` /
+``.corpus-audit`` critic siblings with a minimal canonical ``_review.json``
++ version-stamped ``_meta.json``.
+
+A version directory's ``_progress.json`` holds only the phases a command
+records there (``draft`` from draft, ``revise`` and ``figures`` from
+revise / figures). Review and audit record their phase in their own
+sibling's ``_progress.json`` (``anvil/lib/snippets/progress.md``), so
+:func:`_write_progress` refuses those two names (#1680): a fixture that
+wrote them reached states no command produces.
 
 Kept dependency-light: pure ``pathlib`` + ``json``, no anvil imports, so
 the fixtures never fight the skill-lib loader for import order.
@@ -37,6 +45,13 @@ def write_brief(
 
 
 def _write_progress(version_dir: Path, phases: List[str]) -> None:
+    critic_phases = sorted({"review", "audit"} & set(phases))
+    if critic_phases:
+        raise ValueError(
+            f"phases {critic_phases} are recorded in a critic sibling's "
+            "own _progress.json, never in the version directory's; give "
+            "make_thread a review_score= / audit= instead"
+        )
     block = {
         "version": 1,
         "thread": version_dir.parent.name,
@@ -62,7 +77,7 @@ def _write_review_sibling(
     tag: str,
     score: Optional[int],
     rubric_total: int,
-    advance_threshold: int,
+    advance_threshold: Optional[int],
     critical: bool = False,
 ) -> Path:
     review_dir = thread_dir / f"{slug}.{n}.{tag}"
@@ -105,8 +120,9 @@ def _write_review_sibling(
         "scorecard_kind": "human-verdict",
         "rubric_id": "anvil-memo-v2",
         "rubric_total": rubric_total,
-        "advance_threshold": advance_threshold,
     }
+    if advance_threshold is not None:
+        meta["advance_threshold"] = advance_threshold
     (review_dir / "_meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
@@ -124,15 +140,23 @@ def make_thread(
     phases: Optional[List[str]] = None,
     review_score: Optional[int] = None,
     rubric_total: int = 44,
-    advance_threshold: int = 39,
+    advance_threshold: Optional[int] = 39,
+    review_critical: bool = False,
     audit: Optional[str] = None,
+    corpus_audit: Optional[str] = None,
 ) -> Path:
     """Create a thread directory under ``project_dir``.
 
     ``version=None`` → EMPTY thread (dir exists, no version dirs).
     ``chapter=False`` → version dir exists but lacks the chapter file.
+    ``phases`` → the version dir's own done phases; only what a command
+    records there (default ``["draft"]``, ``["revise"]`` for a revised
+    version). Never ``review`` or ``audit``: those live in the siblings.
     ``review_score`` → write a ``.review`` sibling scored to that total.
+    ``review_critical`` → that review carries a critical flag.
     ``audit`` in {``"clean"``, ``"flagged"``} → write a ``.audit`` sibling.
+    ``corpus_audit`` in {``"clean"``, ``"flagged"``} → write a
+    ``.corpus-audit`` sibling (memoir's corpus tier).
     """
     thread_dir = project_dir / slug
     thread_dir.mkdir(parents=True, exist_ok=True)
@@ -157,18 +181,20 @@ def make_thread(
             score=review_score,
             rubric_total=rubric_total,
             advance_threshold=advance_threshold,
+            critical=review_critical,
         )
-    if audit is not None:
-        _write_review_sibling(
-            thread_dir,
-            slug,
-            version,
-            tag="audit",
-            score=None,
-            rubric_total=rubric_total,
-            advance_threshold=advance_threshold,
-            critical=(audit == "flagged"),
-        )
+    for tag, state in (("audit", audit), ("corpus-audit", corpus_audit)):
+        if state is not None:
+            _write_review_sibling(
+                thread_dir,
+                slug,
+                version,
+                tag=tag,
+                score=None,
+                rubric_total=rubric_total,
+                advance_threshold=advance_threshold,
+                critical=(state == "flagged"),
+            )
     return thread_dir
 
 

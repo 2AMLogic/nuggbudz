@@ -150,7 +150,7 @@ resolves the circularity directly:
 **Foreign body-filename detection (issue #878, independent of the flag
 above).** A bare thread's `.md` body filename may be fixed by a FOREIGN
 pipeline (e.g. `post.md`) rather than any anvil skill's *own* historical
-fixed name (`memo.md`, `proposal.md`, `report.md`, `installation.md`,
+fixed name (`memo.md`, `proposal.md`, `installation.md`,
 `pub.md`) — the historical skill-fixed rename loop only recognizes
 anvil's own names, so it has nothing to match. The planner separately
 scans each bare thread for a **single consistent** non-canonical `.md`

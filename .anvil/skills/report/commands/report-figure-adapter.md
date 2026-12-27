@@ -75,7 +75,7 @@ Nonzero exit, timeout, missing/empty output, or a failed format check → the di
 <thread>.{N}/exhibits/blocks/<unit>/<adapter-name>.<ext>.FAILED.md
 ```
 
-containing the adapter name, unit, substituted command, failure reason, and captured stderr — then **continues with the remaining units** (deck-imagegen's per-prompt containment precedent). A later successful run for the same unit removes the stub.
+containing the adapter name, unit, substituted command, failure reason, and captured stderr — then **continues with the remaining units** (deck-imagegen's per-prompt containment precedent). A later successful run for the same unit removes the stub. **Redact home-directory paths before the stub lands in the tracked version dir (issue #1546)**: adapter stderr routinely names files by absolute path (`/home/<user>/...` — local username included), and a tracked stub in a public consumer repo cannot be un-pushed. The captured text MUST pass through `anvil.lib.sidecar.redact_home_paths()` (the issue #1534 redaction contract) before it is written into the `*.FAILED.md` stub — the dispatcher (`figure_adapters.py::_write_failed_stub`) applies it to the captured stderr and to each argument of the substituted **Command** line before shell-quoting (issue #1550: the `{input}`/`{output}` tokens are substituted with absolute, home-prefixed paths, and quoting first would split a home prefix containing a shell metacharacter such as `/home/O'Neil`); the redaction rewrites only the home prefix to `~`, so the diagnostic detail survives.
 
 ### Graceful degradation (missing binary)
 

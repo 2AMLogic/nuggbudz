@@ -81,7 +81,7 @@ corpus:
   - letters/
 ```
 
-`anvil/lib/project_brief.py::resolve_corpus_dirs` already resolves N
+`anvil/lib/project_brief/voice.py::resolve_corpus_dirs` already resolves N
 declared directories in declared order — **no `anvil/lib/` change is
 needed for the "dual" in dual-corpus**; the contract was already a list.
 Every chapter thread under `documents:` inherits the same resolved corpus.
@@ -229,7 +229,7 @@ authority:
    Git history of `BRIEF.md` is the durable record.
    `anvil/skills/memo/SKILL.md` §"Per-document override contract" is the
    schema-of-record (the fields are shared, in
-   `anvil/lib/project_brief.py`); memoir reuses it verbatim rather than
+   `anvil/lib/project_brief/`); memoir reuses it verbatim rather than
    defining a memoir-local variant.
 
    ```yaml
@@ -361,7 +361,7 @@ of them.
 | `memoir` | per-chapter-thread status orchestrator (read-only) | one `<thread>.*` dir tree (NOT the whole project — see §Relationship to `anvil:project-book`) | (none; reports state + recommends next command) |
 | `memoir-draft <thread>` | drafter | project `BRIEF.md` (+ `corpus:`, `voice:` docs), `<thread>/refs/`, shared `research/`; for revisions, also the prior version + all critic siblings | `<thread>.{N}/<thread>.tex` (+ `provenance.md` when corpus tier active) + `_progress.json` |
 | `memoir-review <thread>` | reviewer (rubric /44 + provenance back-check + voice scoring) | latest `<thread>.{N}/`, resolved corpus/voice docs, `rubric.md` | `<thread>.{N}.review/` |
-| `memoir-audit <thread>` | auditor (factual/narrative consistency, ALWAYS; exhaustive corpus-provenance sweep, conditional) | latest `<thread>.{N}/`, resolved corpus, `rubric.md` | `<thread>.{N}.audit/` (always) + `<thread>.{N}.corpus-audit/` (when corpus tier active) |
+| `memoir-audit <thread>` | auditor (factual/narrative consistency and conditional corpus-provenance sweep) | latest `<thread>.{N}/`, resolved corpus, `rubric.md` | Completes missing siblings: `<thread>.{N}.audit/` (always required) and `<thread>.{N}.corpus-audit/` (required when ≥1 corpus directory resolves) |
 | `memoir-revise <thread>` | reviser (consumes review + audit + corpus-audit when present) | latest `<thread>.{N}/` + all critic siblings | `<thread>.{N+1}/` with `changelog.md`, or reports `AUDITED` |
 | `memoir-figures <thread>` | figurer (diagrams + photo placement + optional PDF) | latest `<thread>.{N}/<thread>.tex`, `project-photos`' `manifest.json` | `<thread>.{N}/exhibits/` + optional `<thread>.pdf` |
 
@@ -389,7 +389,7 @@ issue #346) and writes its sidecar atomically via `anvil/lib/sidecar.py`
 ## Project BRIEF artifact type
 
 `memoir` is registered as a **skill-identity** `artifact_type` value in the
-shared project-BRIEF registry (`anvil/lib/project_brief.py::REGISTERED_ARTIFACT_TYPES`
+shared project-BRIEF registry (`anvil/lib/project_brief/types.py::REGISTERED_ARTIFACT_TYPES`
 / `SKILL_IDENTITY_ARTIFACT_TYPES`; per the
 #386/#408/#432/#440/#460/#486/#686/#697 precedent). In a shared project
 BRIEF, a `documents:` entry with `artifact_type: memoir` declares that
@@ -431,4 +431,6 @@ in an installed consumer repo): a repo-level `.anvil/config.json` with
 `git.commit_per_phase: true` has each write-bearing memoir command end its
 phase by staging only the dirs it wrote and committing as
 `anvil(memoir/<phase>): <thread>.{N} [<state>]`. Default off; the read-only
-`memoir` status orchestrator is exempt by definition.
+`memoir` status orchestrator is exempt by definition. A resumed `memoir-audit`
+includes previously published manifest files that Git tracks or allows as
+new files. It skips the commit when those files have no changes.

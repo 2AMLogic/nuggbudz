@@ -103,13 +103,7 @@ class TestZeroDimensionTolerance:
         assert all(r.unscored for r in reviews)
 
         agg = aggregate(reviews)
-        # Zero dims → total 0, threshold defaults to sum-of-max = 0.
         assert agg.total == 0
-        # With threshold == 0, total (0) >= threshold (0) → ADVANCE is the
-        # documented aggregate behavior for an all-null scorecard; the
-        # honest reading is "nothing scored" and the operator must run a
-        # real review. The contract we lock here is: NO crash, NO critical
-        # flags fabricated, verdict is deterministic.
-        assert agg.verdict in (Verdict.ADVANCE, Verdict.REVISE)
+        assert agg.verdict is Verdict.REVISE
         assert agg.critical_flags == []
         assert agg.scores == []

@@ -2,18 +2,21 @@
 
 Covers the three terminal statuses (`ok` / `degraded` / `error`), the
 no-overwrite rule that protects hand-annotated reference files, ranking
-determinism, and the corpus-selection ladder — all with an injected
-cassette opener, never the live network.
+determinism, the corpus-selection ladder, and what the run report says a
+USPTO search actually did (issue #1757) — all with an injected cassette
+opener, never the live network.
 """
 
 from __future__ import annotations
 
 import urllib.error
 
+import pytest
 import yaml
 
 from _ip_search_fixtures import (
     cassette_opener,
+    failing_opener,
     fixed_clock,
     http_error,
     json_opener,
@@ -21,6 +24,11 @@ from _ip_search_fixtures import (
     no_sleep,
     raising_opener,
     raw_opener,
+    strict_uspto_opener,
+    uspto_app,
+    uspto_no_match,
+    uspto_page,
+    uspto_terms,
 )
 from _ip_search_skill_lib import orchestrate
 
@@ -134,6 +142,150 @@ def test_uspto_corpus_is_selectable(tmp_path):
     assert result.status == "ok"
     assert result.corpus == "uspto"
     assert {r.hit.source for r in result.references} == {"uspto"}
+
+
+# ---------------------------------------------------------------------------
+# What a run reports about its queries (issue #1757)
+# ---------------------------------------------------------------------------
+
+
+def test_report_gives_matched_returned_and_dropped_per_query(tmp_path):
+    thread = make_thread(tmp_path)
+    result = _run(thread)
+    [line] = [
+        line
+        for line in result.report.splitlines()
+        if line.startswith("- `3.1`:")
+    ]
+    # PatentsView is asked for any term, so the line must not claim more.
+    assert line == (
+        "- `3.1`: any of 10 terms (title or abstract), newest first"
+        " — matched 3, returned 3, dropped 0"
+    )
+    assert "terms required" not in result.report
+
+
+def test_uspto_report_says_every_term_was_required(tmp_path):
+    thread = make_thread(tmp_path)
+    result = _run(
+        thread,
+        env=ODP_ENV,
+        opener=strict_uspto_opener([], usable_after=10),
+        corpus="uspto",
+    )
+    assert "- `3.1`: all 10 terms required — matched " in result.report
+
+
+def test_empty_search_warning_says_when_no_total_was_reported(tmp_path):
+    thread = make_thread(tmp_path)
+    no_count = json_opener(
+        {"patentFileWrapperDataBag": [uspto_app() for _ in range(10)]}
+    )
+    result = _run(thread, env=ODP_ENV, opener=no_count, corpus="uspto")
+    [warning] = [w for w in result.warnings if "no usable records" in w]
+    assert "`3.1` matched not reported, returned " in warning
+    assert "None" not in warning
+
+
+def test_uspto_report_says_which_terms_a_relaxed_query_actually_used(tmp_path):
+    thread = make_thread(tmp_path)
+    seen = []
+    result = _run(
+        thread,
+        env=ODP_ENV,
+        opener=strict_uspto_opener(seen),
+        corpus="uspto",
+    )
+
+    assert result.status == "ok"
+    assert result.written
+    requested = {q.ident: q.terms for q in result.queries}
+    # Strict first, then the relaxed retry: ten terms become five, the
+    # union's eight become four.
+    assert [uspto_terms(r) for r in seen] == [10, 5, 10, 5, 8, 4]
+    assert result.outcomes["3.1"].terms == requested["3.1"][:5]
+    assert result.outcomes["3.1"].relaxations == 1
+    [line] = [
+        line
+        for line in result.report.splitlines()
+        if line.startswith("- `3.1`:")
+    ]
+    assert "relaxed 1× to 5 of 10 terms" in line
+    assert "searched: " + ", ".join(requested["3.1"][:5]) in line
+    assert "omitted: " + ", ".join(requested["3.1"][5:]) in line
+
+
+def test_uspto_records_that_came_back_unusable_are_not_reported_as_no_results(
+    tmp_path,
+):
+    thread = make_thread(tmp_path)
+    newest_first = raw_opener(
+        uspto_page([uspto_app() for _ in range(10)], 238442)
+    )
+    result = _run(thread, env=ODP_ENV, opener=newest_first, corpus="uspto")
+
+    assert result.status == "ok"
+    assert result.written == []
+    assert "no results" not in result.report
+    assert "no results" not in " ".join(result.warnings)
+    [warning] = [w for w in result.warnings if "no usable records" in w]
+    assert "`3.1` matched 238442, returned 30, dropped 30" in warning
+    [line] = [
+        line
+        for line in result.report.splitlines()
+        if line.startswith("- `3.1`:")
+    ]
+    assert line.endswith("matched 238442, returned 30, dropped 30 (3 pages)")
+
+
+def test_uspto_404_no_match_is_a_clean_zero_not_a_degraded_run(tmp_path):
+    thread = make_thread(tmp_path)
+    result = _run(
+        thread,
+        env=ODP_ENV,
+        opener=failing_opener(uspto_no_match),
+        corpus="uspto",
+    )
+    assert result.status == "ok"
+    assert result.written == []
+    assert any("no results" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http_error(401),
+        http_error(403),
+        http_error(404, body=b"<html>404 Not Found</html>"),
+        urllib.error.URLError("down"),
+    ],
+)
+def test_uspto_auth_and_unrecognized_failures_still_degrade(tmp_path, error):
+    thread = make_thread(tmp_path)
+    result = _run(
+        thread, env=ODP_ENV, opener=raising_opener(error), corpus="uspto"
+    )
+    assert result.status == "degraded"
+    assert result.written == []
+    assert result.manual_urls
+
+
+def test_relaxation_notes_are_separate_from_the_run_report(tmp_path):
+    """The step's report carries them; the run report has its own section."""
+
+    thread = make_thread(tmp_path)
+    result = _run(
+        thread, env=ODP_ENV, opener=strict_uspto_opener(), corpus="uspto"
+    )
+    assert not any("relaxed" in w for w in result.warnings)
+    notes = orchestrate.relaxation_warnings(result)
+    assert [note.split(" was relaxed")[0] for note in notes] == [
+        "uspto query 3.1",
+        "uspto query 3.2",
+        "uspto query union",
+    ]
+    assert "searched: split-path, excitation, network, leg, ratio" in notes[0]
+    assert orchestrate.relaxation_warnings(_run(thread)) == []
 
 
 def test_auto_prefers_patentsview_when_both_keys_are_set(tmp_path):

@@ -312,6 +312,13 @@ jobs:
             }
           ' "$health"
       - run: BASE=http://localhost:5250 pnpm honeypot-check
+      # Vite 8.4 refuses a second dev server for the same project, so the first
+      # one has to be gone before the next starts.
+      - name: Stop the first server
+        run: |
+          kill $(lsof -ti tcp:5250 -sTCP:LISTEN)
+          for _ in $(seq 30); do lsof -ti tcp:5250 -sTCP:LISTEN >/dev/null || exit 0; sleep 1; done
+          echo "port 5250 is still in use" >&2; exit 1
       # Then the feature, on a second server with its own port and its own
       # `.dev.vars`. Stripe "configured" at a dead address is the enforcement.
       - run: |
